@@ -32,10 +32,11 @@
         <h3>开始一场直播</h3>
         <div class="input-row">
           <input id="room-url" placeholder="粘贴抖音直播间链接，例如 https://live.douyin.com/123456789" spellcheck="false">
+          <label class="check">每 <input id="segment-minutes" type="number" min="1" step="1" placeholder="默认" aria-label="自动封段间隔（分钟）"> 分钟封段</label>
           <label class="check"><input type="checkbox" id="track-cards" checked> 同步抓商品卡（需要独立 Edge 窗口开着直播间）</label>
           <button id="btn-create" class="primary">开一场</button>
         </div>
-        <p class="hint" id="create-hint">录制复用已验证的收流模块；每 30 分钟封一段，封段通过完整解码校验后才进队列。</p>
+        <p class="hint" id="create-hint">封段间隔留空使用系统默认。封好的片段通过校验后进入转写，录制继续。</p>
       </div>
     </div>
 
@@ -80,6 +81,11 @@
 
   <!-- 款库 -->
   <section id="tab-library" class="panel">
+    <div class="actions">
+      <label>主播 <select id="library-host" aria-label="主播"></select></label>
+      <label>场次 <select id="library-scene" aria-label="场次"></select></label>
+      <label><input type="checkbox" id="library-mix"> 跨场混剪</label>
+    </div>
     <div id="style-summary" class="readiness"></div>
     <div class="split">
       <aside class="side">

@@ -13,11 +13,11 @@ from random import SystemRandom
 from pathlib import Path
 from urllib.parse import quote
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from pydantic import BaseModel, Field
 
-from . import asr, capture, classify, config, editing, library, pipeline, render, windows
+from . import asr, capture, classify, config, editing, export_archive, library, pipeline, render, windows
 from .store import now, read, safe_name, seconds_to_tc, uid, write
 
 app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, title="Jarvis 工作台")
@@ -28,6 +28,7 @@ _LOCK = threading.Lock()
 class SessionIn(BaseModel):
     url: str
     track_cards: bool = True
+    segment_minutes: int | None = Field(default=None, ge=1, strict=True)
 
 
 class AnalyzeIn(BaseModel):
@@ -44,17 +45,22 @@ class VerdictIn(BaseModel):
 class ExportIn(BaseModel):
     sku: str
     mode: str = Field(default="final", pattern="^(draft|final)$")
-    mood: str = "暖调电钢琴"
+    mood: str | None = None
     max_seconds: float = config.TARGET_MAX
     style: str = Field(default="classic", pattern="^(classic|official)$")
     review_id: str | None = None
+    session_ids: list[str] | None = None
 
 
 class ReviewIn(BaseModel):
     sku: str
-    style: str = Field(default="official", pattern="^(classic|official)$")
+    style: str = Field(default="classic", pattern="^(classic|official)$")
     model: str = Field(default="compare", pattern="^(deepseek|luna|compare)$")
     session_id: str | None = None
+    session_ids: list[str] | None = None
+    selected: list[str] = Field(default_factory=list)
+    selection_mode: str = Field(default="prefer", pattern="^(only|prefer)$")
+    short: bool = False
     export: bool = True
 
 
@@ -99,6 +105,8 @@ def _job(kind: str, target: str, work) -> dict:
 @app.on_event("startup")
 def _startup() -> None:
     config.ensure_dirs()
+    capture.start_indexing()
+    export_archive.start()
     # 上一次进程被杀时留下的 running 任务：标成中断，别让它永远显示"正在处理"。
     folder = config.WORK / "jobs"
     if folder.is_dir():
@@ -118,7 +126,9 @@ def _startup() -> None:
 @app.get("/api/health")
 def health() -> dict:
     return {"application": "jarvis-workbench", "version": "0.1.0", "at": now(),
-            "library": str(config.LIBRARY), "recordings": str(config.RECORDING_ROOT)}
+            "library": str(config.LIBRARY), "recordings": str(config.RECORDING_ROOT),
+            "default_segment_minutes": config.SEGMENT_SECONDS / 60,
+            "export_archive": str(config.EXPORT_ARCHIVE)}
 
 
 @app.get("/api/pipeline")
@@ -146,9 +156,33 @@ def job(job_id: str) -> dict:
     return entry
 
 
+def _can_dismiss_job(entry: dict) -> bool:
+    return entry.get("kind") in {"export", "review"} and entry.get("status") in {"error", "interrupted"}
+
+
+@app.post("/api/jobs/{job_id}/dismiss")
+def dismiss_job(job_id: str) -> dict:
+    if not re.fullmatch(r"j-[a-f0-9]{12}", job_id):
+        raise HTTPException(404, "任务不存在")
+    path = config.WORK / "jobs" / f"{job_id}.json"
+    with _LOCK:
+        entry = read(path)
+        if not entry:
+            raise HTTPException(404, "任务不存在")
+        if not _can_dismiss_job(entry):
+            raise HTTPException(409, "只能移除失败或已中断的导出任务")
+        if not entry.get("dismissed_at"):
+            entry["dismissed_at"] = now()
+            write(path, entry)
+        if job_id in JOBS:
+            JOBS[job_id]["dismissed_at"] = entry["dismissed_at"]
+    return {"id": job_id, "dismissed_at": entry["dismissed_at"]}
+
+
 @app.get("/api/jobs")
 def jobs() -> list:
-    merged = {e["id"]: e for e in JOBS.values()}
+    with _LOCK:
+        merged = JOBS.copy()
     folder = config.WORK / "jobs"
     if folder.is_dir():
         for path in folder.glob("*.json"):
@@ -158,8 +192,8 @@ def jobs() -> list:
     rows = [{"id": e["id"], "kind": e.get("kind"), "target": e.get("target"), "status": e.get("status"),
              "stage": e.get("stage"), "progress": e.get("progress"), "detail": e.get("detail"),
              "started_at": e.get("started_at"), "ended_at": e.get("ended_at"),
-             "result": e.get("result"), "error": e.get("error")}
-            for e in merged.values()]
+             "result": e.get("result"), "error": e.get("error"), "can_dismiss": _can_dismiss_job(e)}
+            for e in merged.values() if not e.get("dismissed_at")]
     rows.sort(key=lambda r: r.get("started_at") or "", reverse=True)
     return rows[:30]
 
@@ -173,7 +207,7 @@ def sessions() -> list:
 @app.post("/api/sessions")
 def create_session(body: SessionIn) -> dict:
     try:
-        return capture.create(body.url, body.track_cards)
+        return capture.create(body.url, body.track_cards, segment_minutes=body.segment_minutes)
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
 
@@ -181,34 +215,30 @@ def create_session(body: SessionIn) -> dict:
 @app.get("/api/sessions/{session_id}")
 def session_detail(session_id: str) -> dict:
     try:
-        data = capture.status(session_id)
+        data = capture.cached_status(session_id)
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
-    line = windows.timeline(session_id)
+    if data["status"] == "missing":
+        raise HTTPException(404, "场次尚未入索引")
+    line = windows.timeline(session_id, cached=data)
     data["timeline"] = {"end": line["end"], "session_start": line["session_start"],
                         "segments": [{k: s[k] for k in ("id", "seq", "t0", "duration", "wall_start")}
                                      for s in line["segments"]]}
     data["asr"] = asr.status(session_id)
     data["ledger"] = library.ledgers(session_id)
-    data["cards"] = _card_summary(session_id)
+    data["cards"] = data.get("cards") or {"lines": 0, "skus": {}}
     return data
 
 
 def _card_summary(session_id: str) -> dict:
-    from . import cards as cards_module
-    rows = cards_module.load(session_id)
-    skus = {}
-    for row in rows:
-        if row["state"] == "card" and row["sku"]:
-            skus[row["sku"]] = {"price": row.get("price"), "title": row.get("title")}
-    return {"lines": len(rows), "skus": skus}
+    return capture.cached_status(session_id).get("cards") or {"lines": 0, "skus": {}}
 
 
 @app.get("/api/sessions/{session_id}/live")
 def session_live(session_id: str) -> dict:
     """轻量轮询：只回录制遥测，不读分段树、不扫商品卡全文。"""
     try:
-        data = capture.status(session_id, with_live=True)
+        data = capture.cached_status(session_id)
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
     return {"id": data.get("id"), "status": data.get("status"), "worker": data.get("worker"),
@@ -280,7 +310,7 @@ def asr_status(session_id: str) -> dict:
 # ---------- 10 分钟窗口与归款 ----------
 @app.get("/api/sessions/{session_id}/windows")
 def windows_preview(session_id: str) -> dict:
-    line = windows.timeline(session_id)
+    line = windows.timeline(session_id, cached=capture.cached_status(session_id))
     rows = windows.windows(session_id)
     preview = []
     for window in rows:
@@ -330,18 +360,53 @@ def ledger(session_id: str) -> dict:
 
 
 # ---------- 款库 / 未采用库 ----------
+@app.get("/api/library/scenes")
+def library_scenes() -> list:
+    scenes = []
+    for scene in capture.list_sessions():
+        if not scene.get("room_id") or not (scene["segments"] or scene["status"] == "recording"):
+            continue
+        anchors = [seg.get("anchor") for seg in scene["segments"]]
+        anchor = next((name for name in reversed(anchors) if name and not re.fullmatch(r"[\d./\- ]+", name)), None)
+        scenes.append({"id": scene["id"], "room_id": scene["room_id"], "anchor": anchor,
+                       "started_at": scene.get("created_at") or scene["id"], "status": scene["status"]})
+    return scenes
+
+
+def _session_scope(session_id: str | None, session_ids: list[str] | None) -> list[str] | None:
+    if session_ids is None:
+        return [session_id] if session_id else None
+    if session_id or not session_ids:
+        raise HTTPException(400, "请明确选择一个或多个直播场次")
+    rooms = set()
+    for scene in session_ids:
+        try:
+            meta = capture.cached_status(scene)
+        except ValueError as exc:
+            raise HTTPException(400, "场次编号无效") from exc
+        if not meta.get("room_id"):
+            raise HTTPException(404, "找不到所选直播场次")
+        rooms.add(meta["room_id"])
+    if len(rooms) > 1:
+        raise HTTPException(400, "跨场混剪只允许选择同一直播间的场次")
+    return list(dict.fromkeys(session_ids))
+
+
 @app.get("/api/styles")
-def styles(session_id: str | None = None) -> list:
-    rows = library.styles()
-    reasons = {row["sku"]: row for row in library.readiness()}
+def styles(session_id: str | None = None, session_ids: list[str] | None = Query(default=None)) -> list:
+    scope = _session_scope(session_id, session_ids)
+    rows = library.styles(scope)
+    reasons = {row["sku"]: row for row in library.readiness(scope)}
     for row in rows:
         info = reasons.get(row["sku"]) or {}
         row["blockers"] = info.get("blockers", [])
         row["can_export"] = info.get("can_export", False)
         row["exported"] = info.get("exported", [])
-    if session_id:
+    if scope:
         known = {row["sku"] for row in rows}
-        for sku, info in (_card_summary(session_id).get("skus") or {}).items():
+        cards = {sku: info for scene in reversed(scope) for sku, info in
+                 (_card_summary(scene).get("skus") or {}).items()}
+        for sku, info in cards.items():
             if sku in known:
                 continue
             rows.append({"sku": sku, "name": (info or {}).get("title") or sku, "aliases": [],
@@ -353,23 +418,24 @@ def styles(session_id: str | None = None) -> list:
 
 
 @app.get("/api/readiness")
-def readiness(session_id: str | None = None) -> dict:
-    rows = library.readiness()
+def readiness(session_id: str | None = None, session_ids: list[str] | None = Query(default=None)) -> dict:
+    scope = _session_scope(session_id, session_ids)
+    rows = library.readiness(scope)
     known = {row["sku"] for row in rows}
-    if session_id:
-        from . import cards as cards_module
-        for sku, info in (_card_summary(session_id).get("skus") or {}).items():
+    if scope:
+        cards = {sku for scene in scope for sku in (_card_summary(scene).get("skus") or {})}
+        for sku in sorted(cards):
             if sku in known:
                 continue
             rows.append({"sku": sku, "ready_seconds": 0, "takes": 0, "drops": 0, "pending": 0, "days": [],
                          "can_export": False, "exported": [],
                          "blockers": ["只看到商品卡，还没封段/分析：这段素材还没进归款"]})
     segments = 0
-    if session_id:
+    for scene in scope or []:
         try:
-            segments = len(capture.scan(session_id))
+            segments += capture.cached_status(scene).get("segment_count", 0)
         except (KeyError, ValueError):
-            segments = 0
+            continue
     return {"styles": rows,
             "summary": {
                 "styles": len(rows),
@@ -381,11 +447,20 @@ def readiness(session_id: str | None = None) -> dict:
 
 
 @app.get("/api/styles/{sku}")
-def style(sku: str) -> dict:
+def style(sku: str, session_ids: list[str] | None = Query(default=None)) -> dict:
     try:
-        return library.style_detail(sku)
+        return library.style_detail(sku, _session_scope(None, session_ids))
     except KeyError as exc:
         raise HTTPException(404, str(exc)) from exc
+
+
+@app.get("/api/styles/{sku}/sentences")
+def style_sentences(sku: str, session_ids: list[str] = Query()) -> dict:
+    scope = _session_scope(None, session_ids)
+    try:
+        return {"sentences": editing.sentence_list(sku, scope)}
+    except editing.ReviewError as exc:
+        return {"sentences": [], "reason": str(exc)}
 
 
 @app.get("/api/records")
@@ -466,8 +541,8 @@ def clip(record_id: str):
 
 
 # ---------- 导出 ----------
-def _compose_takes(sku: str, max_seconds: float) -> list[dict]:
-    rows = library.records(kind="take", sku=sku, limit=200)
+def _compose_takes(sku: str, max_seconds: float, session_ids: list[str] | None = None) -> list[dict]:
+    rows = library.records(kind="take", sku=sku, limit=200, session_ids=session_ids)
     seen, takes = set(), []
     for row in rows:
         if row["id"].endswith("-h") or row["id"] in seen:
@@ -476,7 +551,7 @@ def _compose_takes(sku: str, max_seconds: float) -> list[dict]:
         if data.get("superseded_by"):
             continue
         takes.append(data)
-    takes.sort(key=lambda r: (r["date"], r["in_s"]))
+    takes.sort(key=lambda r: (r["date"], r["session_id"], r["in_s"]))
     picked, projected = [], 0.0
     for take in takes:
         seconds = (float(take["out_s"]) - float(take["in_s"])) / config.SPEED
@@ -493,14 +568,25 @@ def _render_approved(sku, style, review_id, mood, report):
     review, takes = editing.approved(review_id, sku, style)
     date = takes[0]["date"]
     title = f"{takes[0].get('style_name') or sku} {review_id} 商业版"
+    chosen = review["plan"].get("mood")
+    if mood is None:
+        mood = chosen if isinstance(chosen, str) and chosen in render.music.MOODS else "暖调电钢琴"
     return render.export(takes, title, config.LIBRARY / "exports" / date, mood=mood,
-                         style=style, review_id=review_id, report=report)
+                         style=style, review_id=review_id, short=bool(review.get("short")), report=report)
 
 
 @app.post("/api/reviews")
 def create_review(body: ReviewIn) -> dict:
+    options = {}
     try:
-        candidates, sources = editing.snapshot(body.sku, body.session_id)
+        if body.session_ids is None:
+            if body.selected or body.selection_mode == "only" or body.short:
+                raise editing.ReviewError("手动选句和短版需要先选择直播场次")
+            candidates, sources = editing.snapshot(body.sku, body.session_id)
+        else:
+            scope = _session_scope(body.session_id, body.session_ids)
+            candidates, sources = editing.scoped_candidates(body.sku, scope, body.selected, body.selection_mode)
+            options = {"session_ids": scope, "short": body.short}
         if not candidates:
             raise editing.ReviewError("这款还没有可审的完整原句")
     except editing.ReviewError as exc:
@@ -514,7 +600,7 @@ def create_review(body: ReviewIn) -> dict:
     def work(log, report):
         report("同款定剪", 10, f"{len(candidates)} 条原句 · {len(models)} 个版本")
         with ThreadPoolExecutor(len(models)) as pool:
-            futures = [pool.submit(editing.decide, review_id, body.sku, body.style, model, candidates, sources)
+            futures = [pool.submit(editing.decide, review_id, body.sku, body.style, model, candidates, sources, **options)
                        for review_id, model in assignments]
             reviews = [future.result() for future in futures]
         for index, review in enumerate(reviews):
@@ -528,7 +614,7 @@ def create_review(body: ReviewIn) -> dict:
                        f"版本 {label} · {detail}")
 
             try:
-                _render_approved(body.sku, body.style, review["id"], "暖调电钢琴", render_progress)
+                _render_approved(body.sku, body.style, review["id"], None, render_progress)
             except (RuntimeError, OSError) as exc:
                 log(f"版本 {label} · 商业导出失败 · {exc}")
                 review["export_error"] = str(exc)
@@ -539,11 +625,15 @@ def create_review(body: ReviewIn) -> dict:
 
 
 @app.get("/api/reviews")
-def list_reviews(sku: str | None = None, reveal: bool = False) -> list:
+def list_reviews(sku: str | None = None, reveal: bool = False,
+                 session_ids: list[str] | None = Query(default=None)) -> list:
+    scope = _session_scope(None, session_ids)
     rows = []
     for path in (config.LIBRARY / "reviews").glob("r-????????????-[AB].json"):
         row = read(path, {}) or {}
         if not row or (sku and row["sku"] != sku):
+            continue
+        if scope is not None and not set(row.get("session_ids") or [row.get("session_id")]).issubset(scope):
             continue
         if not reveal:
             row = {key: row[key] for key in ("id", "sku", "style", "session_id", "status", "started_at",
@@ -583,7 +673,7 @@ def export_plan(body: ExportIn) -> dict:
         return _job("export", body.sku,
                     lambda log, report: _render_approved(body.sku, body.style, body.review_id, body.mood, report))
     try:
-        takes = _compose_takes(body.sku, body.max_seconds)
+        takes = _compose_takes(body.sku, body.max_seconds, _session_scope(None, body.session_ids))
     except RuntimeError as exc:
         raise HTTPException(400, str(exc)) from exc
     date = takes[0]["date"]
@@ -599,14 +689,16 @@ def exports() -> list:
     if root.is_dir():
         for path in sorted(root.glob("*/*.receipt.json"), reverse=True):
             receipt = read(path, {}) or {}
-            mp4 = Path(receipt.get("mp4") or "")
+            mp4_name = Path(receipt.get("mp4") or "").name
             base = f"/api/exports/file/{path.parent.name}/"
             links = {}
             for name in ("cover", "package"):
                 asset = receipt.get(name)
-                if asset and Path(asset).is_file():
+                if asset and (path.parent / Path(asset).name).is_file():
                     links[f"{name}_url"] = base + quote(Path(asset).name)
-            rows.append({**receipt, **links, "exists": mp4.is_file(), "url": base + quote(mp4.name)})
+            archive = export_archive.status(path) if receipt.get("mode") == "final" else None
+            rows.append({**receipt, **links, "exists": (path.parent / mp4_name).is_file(), "url": base + quote(mp4_name),
+                         "archive": archive})
     return rows
 
 

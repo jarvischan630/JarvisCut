@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import json
 import os
-import shutil
 import sqlite3
 from pathlib import Path
 
@@ -18,9 +17,10 @@ def _env_path(name: str, default: str | Path) -> Path:
 
 # 长期资产：款库、未采用库、导出、场次归档
 LIBRARY = _env_path("JARVIS_LIBRARY", r"D:\JarvisLibrary")
-# 新录制写 E 盘，历史场次保留原路径。
-LEGACY_RECORDING_ROOT = DATA / "sessions"
-RECORDING_ROOT = _env_path("JARVIS_RECORDINGS", r"E:\Project\Jarvis剪辑\JarvisWorkbench\直播录制")
+# 场次控制文件留在项目盘，录制媒体使用单独的路径。
+SESSION_ROOT = DATA / "sessions"
+RECORDING_ROOT = _env_path("JARVIS_RECORDINGS", SESSION_ROOT)
+EXPORT_ARCHIVE = _env_path("JARVIS_EXPORT_ARCHIVE", r"E:\Project\Jarvis剪辑\JarvisWorkbench\成片")
 # 中间产物（转写缓存、渲染临时）
 WORK = _env_path("JARVIS_WORK", DATA / "work")
 
@@ -85,7 +85,7 @@ def model_key() -> str | None:
 
 def ensure_dirs() -> None:
     for path in (LIBRARY, LIBRARY / "styles", LIBRARY / "idle", LIBRARY / "sessions", LIBRARY / "exports",
-                 RECORDING_ROOT, WORK):
+                 SESSION_ROOT, WORK):
         path.mkdir(parents=True, exist_ok=True)
 
 
@@ -104,8 +104,8 @@ def doctor() -> dict:
         "card_reader": {"ok": CARD_READER.is_file(), "detail": str(CARD_READER)},
         "powershell": {"ok": POWERSHELL.is_file(), "detail": str(POWERSHELL)},
         "library": {"ok": True, "detail": str(LIBRARY)},
-        "recordings": {"ok": True, "detail": str(RECORDING_ROOT),
-                       "free_gb": round(shutil.disk_usage(RECORDING_ROOT if RECORDING_ROOT.exists() else ROOT).free / 2**30, 2)},
+        "recordings": {"ok": True, "detail": str(RECORDING_ROOT)},
+        "export_archive": {"ok": True, "detail": str(EXPORT_ARCHIVE) + "（成片校验后后台归档）"},
         "model_key": {"ok": bool(model_key()), "detail": "已配置 b.ai 凭据" if model_key() else
                       "未配置：归款会走规则模式（可用，但精度低）"},
     }

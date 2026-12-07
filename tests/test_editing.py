@@ -3,10 +3,19 @@ from unittest.mock import patch
 
 from fastapi import HTTPException
 
-from app import api, editing
+from app import api, editing, subtitles
 
 
 class CommercialGateTest(unittest.TestCase):
+    def test_commercial_captions_keep_words_together_and_format_price_digits(self):
+        text = "你最后算完乱七八糟全部扣点啊税啊但是这个二幺九零"
+        words = [{"text": c, "display": c + ("，" if c == "啊" else ""),
+                  "start": i / 8, "end": (i + 1) / 8} for i, c in enumerate(text)]
+        captions = subtitles.make_captions(words, 0, 4, {})
+        lines = [line[2] for line in captions]
+        self.assertTrue(any("扣点" in line for line in lines), lines)
+        self.assertTrue(any("2190" in line for line in lines), lines)
+
     def test_no_approved_review_means_no_commercial_render(self):
         with patch.object(api, "_compose_takes", return_value=[{"date": "2026-12-07"}]), patch.object(api, "_job") as job:
             with self.assertRaises(HTTPException) as result:

@@ -205,10 +205,19 @@ def save_window(session_id: str, window: dict, analysis: dict, date: str, by: st
     return ledger
 
 
+def scoped_rows(session_ids: list[str] | None = None) -> list[dict]:
+    rows = latest()
+    if session_ids is None:
+        return rows
+    selected = set(session_ids)
+    return [row for row in rows if row.get("session_id") in selected]
+
+
 def records(kind: str | None = None, sku: str | None = None, date: str | None = None,
-            session_id: str | None = None, limit: int = 500) -> list[dict]:
+            session_id: str | None = None, limit: int | None = 500,
+            session_ids: list[str] | None = None) -> list[dict]:
     rows = []
-    for row in reversed(latest()):
+    for row in reversed(scoped_rows(session_ids)):
         if kind and row.get("kind") != kind:
             continue
         if sku and row.get("sku") != sku:
@@ -218,7 +227,7 @@ def records(kind: str | None = None, sku: str | None = None, date: str | None = 
         if session_id and row.get("session_id") != session_id:
             continue
         rows.append(row)
-        if len(rows) >= limit:
+        if limit is not None and len(rows) >= limit:
             break
     return rows
 
@@ -233,17 +242,19 @@ def record(record_id: str) -> dict:
     return data
 
 
-def style_detail(sku: str) -> dict:
+def style_detail(sku: str, session_ids: list[str] | None = None) -> dict:
     style = read(_styles_root() / sku / "style.json") or {"sku": sku, "name": sku}
-    rows = [row for row in latest() if row.get("sku") == sku]
+    rows = [row for row in scoped_rows(session_ids) if row.get("sku") == sku]
     by_date: dict[str, list[dict]] = {}
     for row in rows:
-        by_date.setdefault(row["date"], []).append(row)
+        key = (row["date"], row["session_id"] if session_ids is not None else "")
+        by_date.setdefault(key, []).append(row)
     dates = []
-    for date in sorted(by_date, reverse=True):
-        items = by_date[date]
+    for date, session_id in sorted(by_date, reverse=True):
+        items = by_date[date, session_id]
         dates.append({
             "date": date,
+            "session_id": session_id,
             "take": sum(1 for r in items if r["kind"] == "take"),
             "drop": sum(1 for r in items if r["kind"] == "drop"),
             "pending": sum(1 for r in items if r["kind"] == "pending"),
@@ -253,7 +264,7 @@ def style_detail(sku: str) -> dict:
     return {"style": style, "dates": dates}
 
 
-def styles() -> list[dict]:
+def styles(session_ids: list[str] | None = None) -> list[dict]:
     root = _styles_root()
     merged: dict[str, dict] = {}
     if root.is_dir():
@@ -262,7 +273,7 @@ def styles() -> list[dict]:
                 continue
             style = read(child / "style.json") or {"sku": child.name, "name": child.name}
             merged[child.name] = style
-    for row in latest():
+    for row in scoped_rows(session_ids):
         sku = row.get("sku")
         if not sku:
             continue
@@ -277,6 +288,8 @@ def styles() -> list[dict]:
         if sku.startswith("_"):
             continue
         days = sorted(style.pop("_days", set()), reverse=True)
+        if session_ids is not None and not days:
+            continue
         out.append({**style, "days": days, "take_seconds": style.get("_take_seconds", 0),
                     "takes": style.get("_take", 0), "pending": style.get("_pending", 0),
                     "drops": style.get("_drop", 0),
@@ -314,10 +327,19 @@ def idle_records(date: str | None = None, subtype: str | None = None) -> list[di
     return sorted(out, key=lambda r: r["in_s"])
 
 
-def readiness() -> list[dict]:
+def commercial_receipts(sku: str | None = None):
+    for path in (config.LIBRARY / "exports").glob("*/*.receipt.json"):
+        receipt = read(path, {}) or {}
+        if (receipt.get("mode") == "final" and receipt.get("verified_at")
+                and (sku is None or receipt.get("sku") == sku)
+                and receipt.get("mp4") and (path.parent / Path(receipt["mp4"]).name).is_file()):
+            yield receipt
+
+
+def readiness(session_ids: list[str] | None = None) -> list[dict]:
     """每个款离"能出成片"还差什么。透明化，不用人去猜。"""
     grouped: dict[str, dict] = {}
-    for row in latest():
+    for row in scoped_rows(session_ids):
         sku = row.get("sku")
         if not sku:
             continue
@@ -332,14 +354,17 @@ def readiness() -> list[dict]:
         elif row["kind"] == "drop":
             item["drops"] += 1
     exported = {}
-    root = config.LIBRARY / "exports"
-    if root.is_dir():
-        for path in root.glob("*/*.receipt.json"):
-            receipt = read(path, {}) or {}
-            sku = receipt.get("sku")
-            if sku:
-                exported.setdefault(sku, []).append({"title": receipt.get("title"), "seconds": receipt.get("seconds"),
-                                                     "mp4": receipt.get("mp4")})
+    for receipt in commercial_receipts():
+        if session_ids is not None and not any(
+            set(session_ids).intersection(Path(shot["source"]).parts)
+            or shot.get("session_id") in session_ids
+            for shot in receipt.get("shots", [])
+        ):
+            continue
+        sku = receipt.get("sku")
+        if sku:
+            exported.setdefault(sku, []).append({"title": receipt.get("title"), "seconds": receipt.get("seconds"),
+                                                 "mp4": receipt.get("mp4")})
     out = []
     for sku, item in grouped.items():
         ready = round(item["take_seconds"] / config.SPEED, 1)
@@ -363,7 +388,7 @@ def readiness() -> list[dict]:
             "days": sorted(item["dates"], reverse=True),
             "can_export": ready >= config.EXPORT_MIN,
             "exported": done,
-            "blockers": blockers if not done else ["已导出，可在成片页查看"],
+            "blockers": blockers,
         })
     out.sort(key=lambda r: (-r["ready_seconds"], r["sku"]))
     return out

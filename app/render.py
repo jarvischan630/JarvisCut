@@ -20,7 +20,7 @@ from pathlib import Path
 
 import numpy as np
 
-from . import config, music, official_style
+from . import config, fine_cut, music, official_style
 from .store import now, read, safe_name, write
 
 
@@ -89,14 +89,69 @@ MAX_CUE_CHARS = 13
 BREAK_CHARS = "，。！？、；：…,.!?;:"
 
 
-def build_plan(takes: list[dict]) -> dict:
+def _stream_starts(source: Path) -> tuple[float, float]:
+    raw = run([config.FFPROBE, "-v", "error", "-skip_estimate_duration_from_pts", "1", "-show_entries",
+               "format=start_time:stream=codec_type,start_time", "-of", "json", source], pipe=True)
+    info = json.loads(raw)
+    origin = float(info.get("format", {}).get("start_time", 0))
+    starts = {stream["codec_type"]: float(stream.get("start_time", origin)) - origin
+              for stream in reversed(info["streams"]) if stream["codec_type"] in {"audio", "video"}}
+    if "audio" not in starts or "video" not in starts:
+        raise RenderError(f"商业版需要视频和主播原声：{source.name}")
+    return starts["audio"], starts["video"]
+
+
+def _commercial_shot(record: dict, source: Path, original_frames: int, cache: dict) -> tuple[dict, int]:
+    path = _aligned_path(record)
+    if path is None or not path.with_name("audio.wav").is_file():
+        raise RenderError(f"缺少逐字对齐或原声，请重新转写：{source.name}")
+    if path not in cache:
+        cache[path] = read(path), _stream_starts(source)
+    aligned, (origin, video_start) = cache[path]
+    sentences = record["sentences"]
+    try:
+        word_range = fine_cut.word_slice(aligned, sentences[0]["n"], sentences[-1]["n"],
+                                         record.get("edit_begin"), record.get("edit_end"))
+        with wave.open(str(path.with_name("audio.wav")), "rb") as wav:
+            start, end, native_frames, lines = fine_cut.resolve(
+                aligned, wav, word_range, config.FPS, record.get("corrections", {}),
+                record.get("subtitle_script"), record.get("caption_lines"))
+    except (ValueError, IndexError, KeyError, wave.Error) as exc:
+        raise RenderError(f"无法核实原声剪口：{record.get('id') or source.name} · {exc}") from exc
+    first_frame = round(original_frames / config.SPEED)
+    frames = round((original_frames + native_frames) / config.SPEED) - first_frame
+    cursor = first_frame / config.FPS
+    shot_end = cursor + frames / config.FPS
+    cues = [{"start": round(cursor + (left - start) / config.SPEED, 3),
+             "end": round(min(shot_end, cursor + (right - start) / config.SPEED), 3),
+             "text": text} for left, right, text in lines if cursor + (left - start) / config.SPEED < shot_end]
+    if not cues:
+        raise RenderError(f"没有可核实的原声字幕：{record.get('id') or source.name}")
+    return {"in_s": round(start + origin, 4), "out_s": round(end + origin, 4),
+            "frames": frames, "cues": cues, "audio_start": origin, "video_start": video_start}, native_frames
+
+
+def build_plan(takes: list[dict], commercial: bool = False) -> dict:
     """把"同一款的多条 take"排成一条 1.2 倍时间线，同时算好字幕。"""
     shots = []
     cursor = 0.0
+    original_frames = 0
+    cache = {}
     for record in takes:
         source = Path(record["source"])
         if not source.is_file():
             raise RenderError(f"源片不存在：{source}")
+        shot = {"source": str(source), "offset": round(cursor, 3),
+                "session_id": record.get("session_id"),
+                "text": record.get("text") or "", "record_id": record.get("id"),
+                "role": record.get("edit_role") or record.get("sku") or ""}
+        if commercial:
+            resolved, native_frames = _commercial_shot(record, source, original_frames, cache)
+            shot.update(resolved)
+            original_frames += native_frames
+            shots.append(shot)
+            cursor = round(original_frames / config.SPEED) / config.FPS
+            continue
         local_in, local_out = float(record["local_in"]), float(record["local_out"])
         duration = max(0.3, local_out - local_in)
         frames = max(1, round(duration / config.SPEED * config.FPS))
@@ -113,16 +168,11 @@ def build_plan(takes: list[dict]) -> dict:
                     line = []
             if line:
                 cues.append(self_cue(line, local_in, cursor))
-        shots.append({
-            "source": str(source),
+        shots.append({**shot,
             "in_s": round(local_in, 3),
             "out_s": round(local_out, 3),
             "frames": frames,
-            "offset": round(cursor, 3),
             "cues": cues,
-            "text": record.get("text") or "",
-            "record_id": record.get("id"),
-            "role": record.get("edit_role") or record.get("sku") or "",
         })
         cursor += frames / config.FPS
     frames_total = sum(shot["frames"] for shot in shots)
@@ -165,13 +215,6 @@ def build_ass(plan: dict, width: int, height: int, style: str = "classic", cover
     rows = []
     gold = "&H" + "".join(reversed(re.findall("..", official_style.GOLD[1:]))) + "&"
     for shot in plan["shots"]:
-        label = official_style.detail(shot) if official else ""
-        if label:
-            start = shot["offset"]
-            end = start + min(2.4, shot["frames"] / config.FPS)
-            rows.append(f"Dialogue: 1,{ass_time(start)},{ass_time(end)},Narration,,0,0,0,,"
-                        f"{{\\an7\\pos({round(width * .075)},{round(height * .22)})"
-                        f"\\fs{round(height * .024)}\\bord3\\c{gold}\\fad(100,120)}}{label}")
         for cue in shot["cues"]:
             text = cue["text"].replace("\n", " ").replace("{", "(").replace("}", ")")
             if official:
@@ -198,11 +241,40 @@ def _encode_shot(shot: dict, index: int, scratch: Path, width: int, height: int,
           f"scale={width}:{height}:flags=bicubic,setsar=1,"
           f"setpts=(PTS-STARTPTS)/{config.SPEED},fps={config.FPS},"
           f"tpad=stop_mode=clone:stop_duration=2")
-    run([config.FFMPEG, "-y", "-v", "error", "-threads", "2", "-ss", f"{shot['in_s']:.3f}",
-         "-t", f"{duration:.3f}", "-i", shot["source"], "-an", "-vf", vf,
+    precise = "audio_start" in shot
+    picture_in = max(shot["in_s"], shot["video_start"]) if precise else shot["in_s"]
+    lead_frames = round((picture_in - shot["in_s"]) * config.FPS / config.SPEED)
+    if lead_frames >= shot["frames"]:
+        raise RenderError(f"所选原声没有同步画面：{shot['record_id']}")
+    if lead_frames:
+        vf += f",tpad=start_mode=clone:start={lead_frames}"
+    run([config.FFMPEG, "-y", "-v", "error", "-threads", "2", "-ss", f"{picture_in:.6f}",
+         "-t", f"{shot['out_s'] - picture_in:.6f}", "-i", shot["source"], "-an", "-vf", vf,
          "-frames:v", shot["frames"], "-c:v", "libx264", "-threads", "2", "-preset", "veryfast",
          "-crf", str(crf), "-pix_fmt", "yuv420p", "-video_track_timescale", "90000", video])
-    if has_audio(Path(shot["source"])):
+    if precise:
+        pre = min(.35, max(0., shot["in_s"] - shot["audio_start"]))
+        begin = max(0., shot["in_s"] - pre)
+        source = shot["source"]
+        seek = ["-i", source, "-ss", f"{begin:.6f}"] if begin <= shot["video_start"] else ["-ss", f"{begin:.6f}", "-i", source]
+        pcm = run([config.FFMPEG, "-v", "error", *seek, "-map", "0:a:0", "-t", f"{pre + duration + .35:.6f}",
+                   "-ar", str(config.SR), "-ac", "2", "-f", "s16le", "pipe:1"], pipe=True)
+        samples = np.frombuffer(pcm, dtype="<i2").reshape(-1, 2)
+        first = round(pre * config.SR)
+        count = round(duration * config.FPS) * config.SR // config.FPS
+        samples = samples[first:first + count].copy()
+        if count - len(samples) > .22 * config.SR:
+            raise RenderError(f"原声缺字风险：{shot['record_id']}")
+        samples = np.pad(samples, ((0, count - len(samples)), (0, 0)))
+        fade = min(round(.004 * config.SR), len(samples) // 2)
+        if fade:
+            ramp = np.linspace(0, 1, fade)[:, None]
+            samples[:fade] = samples[:fade] * ramp
+            samples[-fade:] = samples[-fade:] * ramp[::-1]
+        with wave.open(str(sound), "wb") as wav:
+            wav.setparams((2, 2, config.SR, 0, "NONE", "not compressed"))
+            wav.writeframes(samples.tobytes())
+    elif has_audio(Path(shot["source"])):
         run([config.FFMPEG, "-y", "-v", "error", "-ss", f"{shot['in_s']:.3f}", "-t", f"{duration:.3f}",
              "-i", shot["source"], "-vn", "-af", f"atempo={config.SPEED}", "-ar", str(config.SR), "-ac", "2",
              "-c:a", "pcm_s16le", sound])
@@ -277,15 +349,9 @@ def _package(plan: dict, scratch: Path, videos: list[Path], sounds: list[Path], 
                 f'text-align:center;font:{size}px Microsoft YaHei;color:white;'
                 f'paint-order:stroke fill;-webkit-text-stroke:3px #100c0a">{content}</div>')
     effects_html = ""
-    detail_html = ""
     if cover:
         assets.extend([(cover, "assets/cover.jpg"), (scratch / "style.json", "assets/style.json"),
                        (scratch / "cover-frame.jpg", "assets/cover-frame.jpg")])
-        detail_html = "\n".join(
-            f'<div at="{row["start"]}" duration="{min(2.4, row["end"] - row["start"]):.3f}" '
-            f'style="position:absolute;left:7.5%;top:22%;font:46px Microsoft YaHei;color:{official_style.GOLD};'
-            f'paint-order:stroke fill;-webkit-text-stroke:3px #100c0a">{escape(label)}</div>'
-            for row in shot_rows if (label := official_style.detail(row)))
         for role in official_style.FX_FREQUENCIES:
             if (scratch / f"fx-{role}.wav").is_file():
                 assets.append((scratch / f"fx-{role}.wav", f"assets/fx-{role}.wav"))
@@ -297,8 +363,7 @@ def _package(plan: dict, scratch: Path, videos: list[Path], sounds: list[Path], 
             '</head><body>\n<section title="直播实拍">\n' + videos_html +
             '\n</section>\n<section title="主播原声">\n' + audio_html +
             '\n</section>\n<section title="字幕">\n' + "\n".join(caption_html) +
-            '\n</section>\n<section title="商品细节">\n' + detail_html +
-            '\n</section>\n<section title="背景音乐"><audio src="assets/bgm-mix.wav" at="0" volume="0.14">'
+            '\n</section>\n<section title="背景音乐"><audio src="assets/bgm-mix.wav" at="0">'
             '</audio></section>\n<section title="短提示音">\n' + effects_html + '\n</section></body></html>')
     markers = [{"id": "k" + row["key"], "t": row["start"], "color": "blue", "name": row["role"]} for row in shot_rows]
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -332,7 +397,8 @@ def _package(plan: dict, scratch: Path, videos: list[Path], sounds: list[Path], 
 
 
 def export(takes: list[dict], title: str, out_dir: Path, mode: str = "final", mood: str = "暖调电钢琴",
-           make_package: bool = True, report=None, style: str = "classic", review_id: str | None = None) -> dict:
+           make_package: bool = True, report=None, style: str = "classic", review_id: str | None = None,
+           short: bool = False) -> dict:
     """report(stage, percent, detail)：给界面用的分阶段进度，失败也不影响渲染。"""
 
     def tell(stage: str, percent: int, detail: str = "") -> None:
@@ -350,7 +416,11 @@ def export(takes: list[dict], title: str, out_dir: Path, mode: str = "final", mo
     config.WORK.mkdir(parents=True, exist_ok=True)
     width, height = (540, 960) if mode == "draft" else (1080, 1920)
     crf = 26 if mode == "draft" else 18
-    plan = build_plan(takes)
+    tell("planning", 1, "核对字级时间码与原声剪口" if review_id else "生成草稿时间线")
+    plan = build_plan(takes, commercial=review_id is not None)
+    low, high = (30, 42) if short else (60, 80)
+    if review_id and style == "classic" and not low <= plan["seconds"] <= high:
+        raise RenderError(f"精剪后 {plan['seconds']:.1f} 秒，本次需要 {low}–{high} 秒，请重新定剪")
     out_dir.mkdir(parents=True, exist_ok=True)
     scratch = Path(tempfile.mkdtemp(prefix="jarvis-render-", dir=str(config.WORK)))
     try:
@@ -373,13 +443,33 @@ def export(takes: list[dict], title: str, out_dir: Path, mode: str = "final", mo
              "-c", "copy", "-movflags", "+faststart", master])
         tell("mixing", 74, "拼接原声")
         speech_chunks = []
+        seconds = plan["seconds"]
+        target = int(round(seconds * config.SR))
+        if review_id:
+            original = scratch / "original.wav"
+            with wave.open(str(original), "wb") as wav:
+                wav.setparams((2, 2, config.SR, 0, "NONE", "not compressed"))
+                for path in sounds:
+                    with wave.open(str(path), "rb") as source:
+                        wav.writeframes(source.readframes(source.getnframes()))
+            pcm = run([config.FFMPEG, "-nostdin", "-v", "error", "-i", original,
+                       "-af", f"atempo={config.SPEED},apad", "-t", f"{seconds:.8f}",
+                       "-f", "s16le", "pipe:1"], pipe=True)
+            voice = np.frombuffer(pcm, dtype="<i2").reshape(-1, 2).astype(np.float32) / 32768.0
+            if len(voice) != target:
+                raise RenderError(f"变速音轨样本数不符：{len(voice)} / {target}")
         for shot, path in zip(plan["shots"], sounds):
-            chunk = _read_wav(path)
             target_samples = shot["frames"] * config.SR // config.FPS
+            if review_id:
+                start = round(shot["offset"] * config.FPS) * config.SR // config.FPS
+                speech_chunks.append(voice[start:start + target_samples])
+                continue
+            chunk = _read_wav(path)
             if len(chunk) < target_samples:
                 chunk = np.pad(chunk, ((0, target_samples - len(chunk)), (0, 0)))
-            chunk = chunk[:target_samples]
-            if review_id:
+            speech_chunks.append(chunk[:target_samples])
+        if review_id:
+            for shot, chunk in zip(plan["shots"], speech_chunks):
                 threshold = .008  # PCM 振幅约 -42 dBFS
                 count = config.SR // 10
                 tail = (-len(chunk)) % count
@@ -389,13 +479,12 @@ def export(takes: list[dict], title: str, out_dir: Path, mode: str = "final", mo
                 gaps = np.diff(np.r_[-1, speech_points, len(voiced)]) - 1
                 if len(speech_points) == 0 or max(gaps) >= 18:
                     raise RenderError(f"{shot['record_id']} 原声存在整段或至少 1.8 秒低音量，请复听")
-            speech_chunks.append(chunk)
-        speech = np.concatenate(speech_chunks)
-        seconds = plan["seconds"]
-        target = int(round(seconds * config.SR))
-        if len(speech) < target:
-            speech = np.pad(speech, ((0, target - len(speech)), (0, 0)))
-        speech = speech[:target]
+            speech = voice
+        else:
+            speech = np.concatenate(speech_chunks)
+            if len(speech) < target:
+                speech = np.pad(speech, ((0, target - len(speech)), (0, 0)))
+            speech = speech[:target]
         measured = {}
         if mode == "final":
             bed = music.to_rate(music.bed(seconds, mood), music.RATE, config.SR)
@@ -466,6 +555,9 @@ def export(takes: list[dict], title: str, out_dir: Path, mode: str = "final", mo
         tell("verifying", 96, "整片解码校验")
         package = None
         if make_package and mode == "final":
+            # 保存与 MP4 相同的主播分轨，包含整轨变速与混音限峰。
+            for path, chunk in zip(sounds, speech_chunks):
+                _write_wav(path, chunk)
             package = _package(plan, scratch, videos, sounds, scratch / "bgm.wav",
                                safe_name(title), mood, output.with_suffix(".motion"), style, cover)
         receipt = {
@@ -481,6 +573,7 @@ def export(takes: list[dict], title: str, out_dir: Path, mode: str = "final", mo
             "speed": config.SPEED,
             "music": mood if mode == "final" else None,
             "shots": [{"source": shot["source"], "in_s": shot["in_s"], "out_s": shot["out_s"],
+                       "session_id": shot["session_id"],
                        "frames": shot["frames"], "text": shot["text"][:80]} for shot in plan["shots"]],
             "mp4": str(output),
             "package": str(package) if package else None,

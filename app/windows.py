@@ -58,16 +58,17 @@ def aligned(segment: dict) -> dict | None:
     return None
 
 
-def timeline(session_id: str) -> dict:
-    meta = read(session_dir(session_id) / "session.json", {}) or {}
+def timeline(session_id: str, *, cached: dict | None = None) -> dict:
+    meta = cached if cached is not None else (read(session_dir(session_id) / "session.json", {}) or {})
     fallback = dt.datetime.fromisoformat(meta["created_at"]) if meta.get("created_at") else dt.datetime.now().astimezone()
     segments = []
-    for segment in scan(session_id):
-        start = _segment_start(segment["source"]) or fallback
+    for segment in (cached["segments"] if cached is not None else scan(session_id)):
+        block_start = _segment_start(segment["source"]) or fallback
+        start = block_start + dt.timedelta(seconds=segment["t0"])
         segments.append({**segment, "wall_start": start.isoformat(), "wall_start_ts": start.timestamp()})
-    # 多段（断流重连）时 source_offset 会从 0 重新开始，不能拿它当会话时间轴；
-    # 统一用"墙钟 - 最早一段的墙钟"做绝对秒。
+    # 每次重连从新的录制目录和偏移零开始，再统一换算成场次时间轴。
     if segments:
+        segments.sort(key=lambda s: s["wall_start_ts"])
         base = min(s["wall_start_ts"] for s in segments)
         for segment in segments:
             segment["t0"] = round(segment["wall_start_ts"] - base, 3)

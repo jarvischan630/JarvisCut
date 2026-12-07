@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import logging
 import os
 import re
 import subprocess
@@ -17,6 +18,7 @@ _SAMPLES: dict[str, tuple[float, int]] = {}
 _LIVE_CACHE: dict[str, tuple[float, dict]] = {}
 _STATUS_CACHE: dict[tuple[str, bool], tuple[float, dict]] = {}
 CACHE_TTL = 2.0
+LOG = logging.getLogger(__name__)
 
 
 def parse_room(url: str) -> str:
@@ -34,45 +36,109 @@ def parse_room(url: str) -> str:
     raise ValueError("请粘贴抖音直播间链接，例如 https://live.douyin.com/123456789")
 
 
-def session_dir(session_id: str) -> Path:
+def _local_dir(session_id: str) -> Path:
     if not re.fullmatch(r"[0-9]{8}-[0-9]{6}-\d{4,}", session_id or ""):
         raise ValueError("场次编号无效")
-    current = config.RECORDING_ROOT / session_id
-    legacy = config.LEGACY_RECORDING_ROOT / session_id
-    if not current.exists() and (legacy / "session.json").is_file():
-        return legacy
-    return current
+    return config.SESSION_ROOT / session_id
+
+
+def session_dir(session_id: str) -> Path:
+    local = _local_dir(session_id)
+    return local if (local / "session.json").is_file() else config.RECORDING_ROOT / session_id
+
+
+def media_dir(session_id: str) -> Path:
+    folder = session_dir(session_id)
+    meta = read(folder / "session.json", {}) or {}
+    return Path(meta["recording_root"]) if meta.get("recording_root") else folder / "media"
+
+
+def _index_root() -> Path:
+    return config.WORK / "recording-index"
+
+
+def cached_status(session_id: str) -> dict:
+    local = _local_dir(session_id)
+    cached = read(_index_root() / f"{session_id}.json", {}) or {}
+    meta = read(local / "session.json", {}) or {}
+    if not cached and not meta:
+        return {"id": session_id, "status": "missing", "segments": []}
+    return {"segments": [], "segment_count": 0, "sealed_seconds": 0, **meta, **cached}
 
 
 def list_sessions() -> list[dict]:
-    found = set()
-    for root in (config.RECORDING_ROOT, config.LEGACY_RECORDING_ROOT):
-        if root.is_dir():
-            found.update(path.name for path in root.iterdir() if (path / "session.json").is_file())
-    return [status(session_id, with_live=False) for session_id in sorted(found, reverse=True)]
+    """网页和队列只读项目盘索引。录制盘不可用时仍可浏览已有场次。"""
+    found = {path.name for path in config.SESSION_ROOT.glob("*") if (path / "session.json").is_file()}
+    found.update(path.stem for path in _index_root().glob("*.json"))
+    return [cached_status(session_id) for session_id in sorted(found, reverse=True)]
 
 
-def create(url: str, track_cards: bool = True) -> dict:
+def refresh_index(*, external: bool) -> None:
+    from . import cards
+
+    roots = ((config.SESSION_ROOT, config.RECORDING_ROOT) if external else (config.SESSION_ROOT,))
+    included = set()
+    for root in roots:
+        for path in sorted(root.glob("*"), reverse=True):
+            meta = read(path / "session.json")
+            if not meta or meta["id"] in included:
+                continue
+            session_id = meta["id"]
+            media = Path(meta.get("recording_root") or path / "media")
+            uses_external = config.RECORDING_ROOT != config.SESSION_ROOT and (
+                root == config.RECORDING_ROOT or media.is_relative_to(config.RECORDING_ROOT))
+            if uses_external != external:
+                continue
+            included.add(session_id)
+            cached = cached_status(session_id)
+            if cached.get("status") == "sealed" and cached.get("indexed_at", 0) > time.time() - 300:
+                continue
+            try:
+                data = status(session_id)
+                if data["status"] == "missing" or (not data["segments"] and cached.get("segments")):
+                    continue
+                card_rows = cards.load(session_id)
+                skus = {row["sku"]: {"price": row.get("price"), "title": row.get("title")}
+                        for row in card_rows if row["state"] == "card" and row["sku"]}
+                write(_index_root() / f"{session_id}.json",
+                      {**data, "cards": {"lines": len(card_rows), "skus": skus}, "indexed_at": time.time()})
+            except (OSError, ValueError):
+                LOG.exception("刷新场次索引失败 %s", session_id)
+
+
+def start_indexing() -> None:
+    def loop(external: bool) -> None:
+        while True:
+            try:
+                refresh_index(external=external)
+            except OSError:
+                LOG.exception("刷新录制索引失败")
+            time.sleep(10)
+
+    for external in ((False,) if config.RECORDING_ROOT == config.SESSION_ROOT else (False, True)):
+        threading.Thread(target=loop, args=(external,), daemon=True).start()
+
+
+def create(url: str, track_cards: bool = True, *, segment_minutes: int | None = None) -> dict:
     config.ensure_dirs()
     room_id = parse_room(url)
     stamp = dt.datetime.now()
     session_id = f"{stamp:%Y%m%d-%H%M%S}-{room_id}"
-    folder = config.RECORDING_ROOT / session_id
+    folder = _local_dir(session_id)
     meta = {
         "id": session_id,
         "room_id": room_id,
         "room_url": f"https://live.douyin.com/{room_id}",
         "created_at": now(),
-        "recording_root": str(folder / "media"),
+        "recording_root": str(config.RECORDING_ROOT / session_id / "media"),
         "track_cards": bool(track_cards),
-        "segment_seconds": config.SEGMENT_SECONDS,
+        "segment_seconds": segment_minutes * 60 if segment_minutes is not None else config.SEGMENT_SECONDS,
         "status": "created",
     }
     write(folder / "session.json", meta)
-    (folder / "media").mkdir(parents=True, exist_ok=True)
     (folder / "logs").mkdir(parents=True, exist_ok=True)
     (folder / "runtime").mkdir(parents=True, exist_ok=True)
-    return status(session_id)
+    return cached_status(session_id)
 
 
 def load(session_id: str) -> dict:
@@ -99,6 +165,7 @@ def start(session_id: str) -> dict:
         state = monitor_state(session_id)
         if state.get("status") in ("recording", "waiting") and _alive(state.get("pid") or 0):
             return status(session_id)
+        media_dir(session_id).mkdir(parents=True, exist_ok=True)
         for name in ("STOP",):
             (folder / "runtime" / name).unlink(missing_ok=True)
         job = {
@@ -184,10 +251,9 @@ _TOTAL_CACHE: dict[str, tuple[float, int]] = {}
 _IMAGE_CACHE: dict[str, tuple[float, float | None, tuple | None]] = {}
 
 
-def _disk_usage(folder: Path) -> tuple[int, float | None, tuple[Path, float, int] | None]:
+def _disk_usage(media: Path) -> tuple[int, float | None, tuple[Path, float, int] | None]:
     """全树统计。E 盘慢的时候这一步要几十秒，所以只给后台刷新线程用，绝不放进请求路径。"""
     total, latest, newest = 0, None, None
-    media = folder / "media"
     if not media.is_dir():
         return 0, None, None
     for root, _dirs, files in os.walk(media):
@@ -224,10 +290,10 @@ def _latest_raw(recording_dir: str | None) -> tuple[Path, float, int] | None:
     return newest
 
 
-def _refresh_total(session_id: str, folder: Path) -> None:
+def _refresh_total(session_id: str, media: Path) -> None:
     """后台把整棵录制树的字节数算出来，下一次请求直接用。"""
     try:
-        total, latest, newest = _disk_usage(folder)
+        total, latest, newest = _disk_usage(media)
         _TOTAL_CACHE[session_id] = (time.time(), total)
         _IMAGE_CACHE[session_id] = (time.time(), latest, newest)
     except OSError:
@@ -340,9 +406,9 @@ def live(session_id: str) -> dict:
     cached_total = _TOTAL_CACHE.get(session_id)
     total = int(state.get("bytes") or (cached_total[1] if cached_total else 0))
     latest = newest[1] if newest else (_IMAGE_CACHE.get(session_id, (0, None, None))[1])
-    # 全树统计放后台，请求永远不等它。
-    if not cached_total or moment - cached_total[0] > 60:
-        threading.Thread(target=_refresh_total, args=(session_id, folder), daemon=True).start()
+    # 只在后台索引更新录制遥测。
+    if state and (not cached_total or moment - cached_total[0] > 60):
+        _refresh_total(session_id, media_dir(session_id))
     previous = _SAMPLES.get(session_id)
     _SAMPLES[session_id] = (moment, total)
     delta = total - previous[1] if previous else 0
@@ -404,6 +470,8 @@ def stop(session_id: str) -> dict:
     folder = session_dir(session_id)
     (folder / "runtime").mkdir(parents=True, exist_ok=True)
     (folder / "runtime" / "STOP").write_text("stop and seal tail", encoding="utf-8")
+    _STATUS_CACHE.pop((session_id, True), None)
+    _STATUS_CACHE.pop((session_id, False), None)
     return status(session_id)
 
 
@@ -463,9 +531,12 @@ def status(session_id: str, with_live: bool = True) -> dict:
         log=str(folder / "logs"),
     )
     monitor = info.get("monitor")
-    if monitor in ("recording", "waiting", "sealing") and info.get("ffmpeg_alive") is not False:
-        meta["status"] = "recording" if monitor == "recording" else monitor
-    elif worker.get("status") in ("running", "starting"):
+    worker_active = worker.get("status") in ("running", "starting")
+    if worker_active and (monitor == "stopped" or (folder / "runtime" / "STOP").is_file()):
+        meta["status"] = "sealing"
+    elif monitor in ("recording", "waiting", "sealing") and info.get("ffmpeg_alive") is not False:
+        meta["status"] = monitor
+    elif worker_active:
         meta["status"] = "recording"
     elif segments:
         meta["status"] = "sealed"
@@ -478,8 +549,7 @@ def scan(session_id: str, fresh: bool = False) -> list[dict]:
     cached = _SCAN_CACHE.get(session_id)
     if cached and not fresh and time.time() - cached[0] < 3:
         return cached[1]
-    folder = session_dir(session_id)
-    media = folder / "media"
+    media = media_dir(session_id)
     rows = []
     if not media.is_dir():
         return rows
