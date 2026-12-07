@@ -1,0 +1,16 @@
+node_modules/
+logs/
+__pycache__/
+*.pyc
+*.pyo
+.DS_Store
+Thumbs.db
+local-data/
+verification/**/run-*/
+verification/**/tmp/
+*.mp4
+*.motion
+*.wav
+*.ass
+!verification/*.png
+data/

@@ -1,0 +1,16 @@
+{
+  "name": "jarvis-workbench",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Jarvis 工作台：录制 / 商品卡 / 逐句转写 / 10 分钟归款 / 商用成片导出，一体化本机应用",
+  "main": "electron/main.js",
+  "scripts": {
+    "start": "electron .",
+    "backend": "python -X utf8 -m uvicorn app.api:app --host 127.0.0.1 --port 8790 --no-access-log",
+    "test": "python -m unittest discover -s tests -v",
+    "state": "python tools/state.py check"
+  },
+  "devDependencies": {
+    "electron": "^33.4.11"
+  }
+}

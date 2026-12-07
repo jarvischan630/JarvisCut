@@ -1,0 +1,147 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Jarvis 工作台</title>
+<link rel="stylesheet" href="/ui/style.css">
+<script defer src="/ui/app.js"></script>
+</head>
+<body>
+<header class="mast">
+  <div class="brand"><span class="dot" id="health-dot"></span> JARVIS <span class="thin">工作台</span></div>
+  <nav class="tabs" id="tabs">
+    <button data-tab="record" class="on">录制</button>
+    <button data-tab="library">款库</button>
+    <button data-tab="unused">未采用</button>
+    <button data-tab="exports">成片</button>
+    <button data-tab="doctor">设置</button>
+  </nav>
+  <div class="session-picker">
+    <label for="session-select">场次</label>
+    <select id="session-select"></select>
+    <button id="session-refresh" class="ghost" title="刷新">↻</button>
+  </div>
+</header>
+
+<main>
+  <!-- 录制 -->
+  <section id="tab-record" class="panel on">
+    <div class="row cards">
+      <div class="card grow">
+        <h3>开始一场直播</h3>
+        <div class="input-row">
+          <input id="room-url" placeholder="粘贴抖音直播间链接，例如 https://live.douyin.com/123456789" spellcheck="false">
+          <label class="check"><input type="checkbox" id="track-cards" checked> 同步抓商品卡（需要独立 Edge 窗口开着直播间）</label>
+          <button id="btn-create" class="primary">开一场</button>
+        </div>
+        <p class="hint" id="create-hint">录制复用已验证的收流模块；每 30 分钟封一段，封段通过完整解码校验后才进队列。</p>
+      </div>
+    </div>
+
+    <div class="row cards">
+      <div class="card">
+        <h3>当前场次</h3>
+        <div id="record-live" class="live-line" data-state="idle"><span class="dot"></span> 还没有开始录制</div>
+        <dl class="kv" id="session-kv"><dt>—</dt><dd>还没有选择场次</dd></dl>
+        <div class="actions">
+          <button id="btn-record" class="primary">开始录制</button>
+          <button id="btn-stop" class="danger">停止并封尾段</button>
+        </div>
+      </div>
+      <div class="card">
+        <h3>流水线</h3>
+        <div class="steps" id="steps">
+          <div class="step" data-step="record"><b>1 录制封段</b><span class="badge" id="step-record">—</span></div>
+          <div class="step" data-step="asr"><b>2 逐句转写</b><span class="badge" id="step-asr">—</span></div>
+          <div class="step" data-step="analyze"><b>3 10 分钟归款</b><span class="badge" id="step-analyze">—</span></div>
+          <div class="step" data-step="export"><b>4 选入与成片</b><span class="badge" id="step-export">—</span></div>
+        </div>
+        <div class="actions">
+          <button id="btn-asr" class="primary">转写本场</button>
+          <button id="btn-analyze" class="primary">分析本场（10 分钟窗口）</button>
+        </div>
+        <p class="hint" id="pipeline-hint"></p>
+        <p class="hint" id="pipeline-line">后台：空闲（重启也会接着处理已录素材）</p>
+      </div>
+    </div>
+
+    <div class="row cards">
+      <div class="card grow">
+        <h3>运行日志 <span class="meta" id="job-meta"></span></h3>
+        <pre id="job-log" class="log">等待任务……</pre>
+      </div>
+      <div class="card">
+        <h3>本场已封存分段</h3>
+        <ul class="list" id="segment-list"><li class="empty">还没有封存分段</li></ul>
+      </div>
+    </div>
+  </section>
+
+  <!-- 款库 -->
+  <section id="tab-library" class="panel">
+    <div id="style-summary" class="readiness"></div>
+    <div class="split">
+      <aside class="side">
+        <div class="side-head">
+          <input id="style-search" placeholder="搜款号 / 名称">
+          <button id="styles-refresh" class="ghost">↻</button>
+        </div>
+        <ul class="list styles" id="style-list"><li class="empty">还没有归款结果</li></ul>
+      </aside>
+      <div class="detail">
+        <div id="style-body" class="empty-state">左边选一个款；点“分析本场”之后才会有内容。</div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 未采用 -->
+  <section id="tab-unused" class="panel">
+    <div class="row cards">
+      <div class="card grow">
+        <h3>未采用库 <span class="meta">废话 / 舍弃 / 待核 都留在这里，可回放、可改判</span></h3>
+        <div class="toolbar">
+          <select id="unused-kind">
+            <option value="idle">废话</option>
+            <option value="drop">舍弃</option>
+            <option value="pending">待核</option>
+          </select>
+          <select id="unused-date"><option value="">全部日期</option></select>
+          <button id="unused-refresh" class="ghost">刷新</button>
+        </div>
+        <div id="unused-body" class="empty-state">还没有未采用记录。</div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 成片 -->
+  <section id="tab-exports" class="panel">
+    <div class="row cards">
+      <div class="card grow">
+        <h3>导出任务 <span class="meta">实时进度：选段 → 逐段编码 → 配乐 → 烧字幕 → 校验 → 打包</span></h3>
+        <div id="jobs-body" class="empty-state">当前没有导出任务。</div>
+        <div id="all-reviews"></div>
+      </div>
+    </div>
+    <div class="row cards">
+      <div class="card grow">
+        <h3>成片 <span class="meta">商用版：1080×1920 / 30fps / 1.2 倍速 / 烧字幕 / 原创配乐 / 技术核验</span></h3>
+        <div id="export-body" class="empty-state">还没有导出。去款库选一个款导出。</div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 设置 -->
+  <section id="tab-doctor" class="panel">
+    <div class="row cards">
+      <div class="card grow">
+        <h3>环境自检</h3>
+        <div id="doctor-body" class="empty-state">读取中……</div>
+      </div>
+    </div>
+  </section>
+</main>
+
+<div id="toast" class="toast"></div>
+</body>
+</html>
