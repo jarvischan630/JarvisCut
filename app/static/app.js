@@ -137,7 +137,6 @@ function renderSession(session) {
     renderLive(null);
     $('#btn-record').disabled = true;
     $('#btn-stop').disabled = true;
-    $('#btn-asr').disabled = true;
     $('#btn-analyze').disabled = true;
     return;
   }
@@ -157,12 +156,14 @@ function renderSession(session) {
     || (live.monitor === 'recording' && live.ffmpeg_alive !== false));
   $('#btn-record').disabled = recording || sealing;
   $('#btn-stop').disabled = !recording;
-  $('#btn-asr').disabled = !session.segment_count;
   $('#btn-analyze').disabled = !(session.asr && session.asr.done > 0);
   const asr = session.asr || {};
   setStep('record', recording || sealing ? 'run' : (session.segment_count ? 'ok' : ''),
     sealing ? '正在封尾段' : (recording ? `录制中 ${fmtClock(live.elapsed || 0)} · ${live.disk_mb || 0} MB` : `${session.segment_count} 段`));
-  setStep('asr', asr.status === 'running' ? 'run' : (asr.done ? 'ok' : ''), asr.total ? `${asr.done || 0}/${asr.total}` : (asr.status || '—'));
+  const asrLabel = { running: '本地转写中', stopping: '正在停止', stopped: '已停止', error: '转写失败',
+    interrupted: '已中断', waiting: '等剪映字幕', finished: '字幕就绪' }[asr.status];
+  setStep('asr', ['running', 'stopping'].includes(asr.status) ? 'run' : (asr.done ? 'ok' : ''),
+    asr.total ? `${asrLabel || '字幕'} · ${asr.done || 0}/${asr.total}` : '等首段封存');
   const ledger = session.ledger || [];
   const totals = ledger.reduce((acc, row) => {
     acc.blocks += row.blocks || 0;
@@ -251,9 +252,30 @@ function renderSegments(session) {
   const segments = (session.timeline || {}).segments || [];
   if (!segments.length) { list.appendChild(el('li', { class: 'empty', text: '还没有封存分段' })); return; }
   for (const segment of segments) {
+    const copy = el('button', { type: 'button', text: '复制视频路径' });
+    copy.onclick = async () => {
+      try { await navigator.clipboard.writeText(segment.source); toast('已复制封段视频路径'); }
+      catch (error) { toast(error.message, true); }
+    };
+    const upload = el('input', { type: 'file', accept: '.srt', 'aria-label': '导入这段视频的剪映 SRT' });
+    upload.onchange = async () => {
+      const file = upload.files[0];
+      if (!file) return;
+      upload.disabled = true;
+      try {
+        const result = await api(`/api/sessions/${session.id}/segments/${segment.id}/subtitles`,
+          { method: 'POST', body: JSON.stringify({ srt: await file.text() }) });
+        toast(`已导入 ${result.sentences} 条字幕`);
+        if (state.sessionId === session.id) await loadSession();
+      } catch (error) { toast(error.message, true); }
+      finally { upload.value = ''; upload.disabled = false; }
+    };
     list.appendChild(el('li', {}, [
       el('div', { class: 't', text: `#${segment.seq + 1}  ${fmtClock(segment.duration)}  ${segment.id.slice(0, 12)}` }),
       el('div', { class: 'm', text: `会话 ${fmtClock(segment.t0)} 起 · ${segment.wall_start || ''}` }),
+      el('div', { class: 'actions' }, [
+        copy, segment.has_subtitles ? el('span', { class: 'm', text: '字幕已就绪' }) : upload,
+      ]),
     ]));
   }
 }
@@ -323,16 +345,15 @@ async function pollJob() {
     state.jobId = null;
     await loadSession();
     if (state.tab === 'library') await loadStyles();
+  } else if (entry.status === 'stopped') {
+    state.jobId = null;
+    await loadSession();
   } else {
     toast(entry.error || '任务失败', true);
     state.jobId = null;
   }
 }
 
-$('#btn-asr').addEventListener('click', () => {
-  if (!state.sessionId) return;
-  startJob(`/api/sessions/${state.sessionId}/transcribe`, {}, '逐句转写');
-});
 $('#btn-analyze').addEventListener('click', () => {
   if (!state.sessionId) return;
   startJob(`/api/sessions/${state.sessionId}/analyze`, { force: false }, '10 分钟归款');
@@ -877,6 +898,21 @@ async function refreshPipeline() {
     line.textContent = bits.join(' · ');
     line.style.color = p.stage === 'error' ? '#f2606a' : '';
     if (p.error) line.textContent += ' · ' + String(p.error).slice(0, 120);
+    const task = p.transcription;
+    const stop = $('#btn-stop-asr');
+    stop.hidden = !task || !['running', 'stopping'].includes(task.status);
+    stop.disabled = !task || task.status !== 'running';
+    $('#asr-line').textContent = task
+      ? `${task.status === 'stopping' ? '正在停止' : '本地转写'} · 场次 ${task.session_id} · ${task.done}/${task.total} 段 · 已用 ${fmtClock(Math.max(0, (Date.now() - Date.parse(task.started_at)) / 1000))}${task.current ? ' · ' + task.current : ''}`
+      : '本地转写空闲';
+    stop.onclick = async () => {
+      stop.disabled = true;
+      try {
+        await api(`/api/sessions/${task.session_id}/transcribe/${task.task_id}/stop`, { method: 'POST' });
+        toast('已请求停止该场转写');
+      } catch (error) { toast(error.message, true); }
+      await refreshPipeline();
+    };
   } catch { /* 后端重启中 */ }
 }
 

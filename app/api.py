@@ -35,6 +35,10 @@ class AnalyzeIn(BaseModel):
     force: bool = False
 
 
+class SubtitleIn(BaseModel):
+    srt: str = Field(min_length=1, max_length=2_000_000)
+
+
 class VerdictIn(BaseModel):
     kind: str = Field(pattern="^(take|drop|idle|pending)$")
     sku: str | None = None
@@ -83,9 +87,10 @@ def _job(kind: str, target: str, work) -> dict:
     def runner() -> None:
         try:
             entry["result"] = work(log, report)
-            entry["status"] = "done"
-            entry["stage"] = "完成"
-            entry["progress"] = 100
+            if kind == "transcribe" and entry["result"].get("status") == "stopped":
+                entry.update(status="stopped", stage="已停止")
+            else:
+                entry.update(status="done", stage="完成", progress=100)
         except Exception as exc:  # noqa: BLE001 - 失败必须原样可见
             entry["error"] = f"{type(exc).__name__}: {exc}"
             entry["status"] = "error"
@@ -222,9 +227,12 @@ def session_detail(session_id: str) -> dict:
         raise HTTPException(404, "场次尚未入索引")
     line = windows.timeline(session_id, cached=data)
     data["timeline"] = {"end": line["end"], "session_start": line["session_start"],
-                        "segments": [{k: s[k] for k in ("id", "seq", "t0", "duration", "wall_start")}
-                                     for s in line["segments"]]}
-    data["asr"] = asr.status(session_id)
+                        "segments": [
+                            {**{k: s[k] for k in ("id", "seq", "t0", "duration", "wall_start", "source")},
+                             "has_subtitles": windows.aligned_path(s) is not None}
+                            for s in line["segments"]
+                        ]}
+    data["asr"] = asr.status(session_id, data["segments"])
     data["ledger"] = library.ledgers(session_id)
     data["cards"] = data.get("cards") or {"lines": 0, "skus": {}}
     return data
@@ -292,19 +300,42 @@ def transcribe(session_id: str) -> dict:
     if not capture.scan(session_id):
         raise HTTPException(400, "还没有已封存的分段，先录制或等它封段")
 
-    def work(log):
+    def work(log, report):
         todo = asr.pending(session_id)
         log(f"待转写 {len(todo)} 段")
         result = asr.transcribe_all(session_id)
-        log(f"转写完成：{result.get('done')}/{result.get('total')}")
+        log(f"转写{'已停止' if result['status'] == 'stopped' else '完成'}：{result['done']}/{result['total']}")
         return result
 
     return _job("transcribe", session_id, work)
 
 
+@app.post("/api/sessions/{session_id}/transcribe/{task_id}/stop")
+def stop_transcription(session_id: str, task_id: str) -> dict:
+    if not asr.stop(session_id, task_id):
+        raise HTTPException(409, "这项转写已结束，请刷新状态")
+    return {"status": "stopping"}
+
+
+@app.post("/api/sessions/{session_id}/segments/{segment_id}/subtitles")
+def import_subtitles(session_id: str, segment_id: str, body: SubtitleIn) -> dict:
+    segment = next((item for item in capture.scan(session_id) if item["id"] == segment_id), None)
+    if segment is None:
+        raise HTTPException(404, "本场找不到这个已封存分段")
+    try:
+        count = asr.import_srt(session_id, segment, body.srt)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except FileExistsError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    pipeline.kick()
+    return {"sentences": count}
+
+
 @app.get("/api/sessions/{session_id}/asr-status")
 def asr_status(session_id: str) -> dict:
-    return {**asr.status(session_id), "pending": len(asr.pending(session_id))}
+    current = asr.status(session_id)
+    return {**current, "pending": current["total"] - current["done"]}
 
 
 # ---------- 10 分钟窗口与归款 ----------
@@ -323,7 +354,7 @@ def windows_preview(session_id: str) -> dict:
 
 @app.post("/api/sessions/{session_id}/analyze")
 def analyze(session_id: str, body: AnalyzeIn) -> dict:
-    def work(log):
+    def work(log, report):
         known = library.known_skus()
         rows = windows.windows(session_id)
         if not rows:
