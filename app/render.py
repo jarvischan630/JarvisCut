@@ -20,7 +20,7 @@ from pathlib import Path
 
 import numpy as np
 
-from . import config, fine_cut, music, official_style
+from . import config, fine_cut, library, music, official_style
 from .store import now, read, safe_name, write
 
 
@@ -103,21 +103,44 @@ def _stream_starts(source: Path) -> tuple[float, float]:
 
 def _commercial_shot(record: dict, source: Path, original_frames: int, cache: dict) -> tuple[dict, int]:
     path = _aligned_path(record)
-    if path is None or not path.with_name("audio.wav").is_file():
-        raise RenderError(f"缺少逐字对齐或原声，请重新转写：{source.name}")
+    if path is None:
+        raise RenderError(f"缺少对齐，请重新转写：{source.name}")
     if path not in cache:
-        cache[path] = read(path), _stream_starts(source)
+        aligned = read(path)
+        if not aligned:
+            raise RenderError(f"对齐数据不可读：{source.name}")
+        cache[path] = aligned, _stream_starts(source)
     aligned, (origin, video_start) = cache[path]
     sentences = record["sentences"]
-    try:
-        word_range = fine_cut.word_slice(aligned, sentences[0]["n"], sentences[-1]["n"],
-                                         record.get("edit_begin"), record.get("edit_end"))
-        with wave.open(str(path.with_name("audio.wav")), "rb") as wav:
-            start, end, native_frames, lines = fine_cut.resolve(
-                aligned, wav, word_range, config.FPS, record.get("corrections", {}),
-                record.get("subtitle_script"), record.get("caption_lines"))
-    except (ValueError, IndexError, KeyError, wave.Error) as exc:
-        raise RenderError(f"无法核实原声剪口：{record.get('id') or source.name} · {exc}") from exc
+    sentence_timed = aligned.get("provider") == "jianying_srt"
+    if sentence_timed:
+        if record.get("edit_begin") or record.get("edit_end"):
+            raise RenderError("剪映 SRT 只有句级时间码，不能使用逐字剪口")
+        # SRT uses the media timeline, not the time origin of an extracted WAV.
+        start, declared_end = max(0., origin, sentences[0]["start"]), sentences[-1]["end"]
+        native_frames = math.floor((declared_end - start) * config.FPS + 1e-8)
+        if native_frames < 1:
+            raise RenderError(f"句级原声没有完整帧：{source.name}")
+        # Round inward so a frame or audio padding cannot include an unselected next line.
+        end = min(declared_end, start + native_frames / config.FPS)
+        retained = [row for row in sentences if min(end, row["end"]) > max(start, row["start"])]
+        lines = [(max(start, row["start"]), min(end, row["end"]), row["text"]) for row in retained]
+    else:
+        audio_path = path.with_name("audio.wav")
+        if not audio_path.is_file():
+            raise RenderError(f"缺少逐字对齐原声，请重新转写：{source.name}")
+        try:
+            first, last = fine_cut.word_slice(aligned, sentences[0]["n"], sentences[-1]["n"],
+                                              record.get("edit_begin"), record.get("edit_end"))
+            with wave.open(str(audio_path), "rb") as wav:
+                start, end, native_frames, lines = fine_cut.resolve(
+                    aligned, wav, (first, last), config.FPS, record.get("corrections", {}),
+                    record.get("subtitle_script"), record.get("caption_lines"))
+            retained = [row for row in sentences if
+                        aligned["sentences"][row["n"]]["word_start"] <= last and
+                        aligned["sentences"][row["n"]]["word_end"] >= first]
+        except (ValueError, IndexError, KeyError, TypeError, wave.Error) as exc:
+            raise RenderError(f"无法核实原声剪口：{record.get('id') or source.name} · {exc}") from exc
     first_frame = round(original_frames / config.SPEED)
     frames = round((original_frames + native_frames) / config.SPEED) - first_frame
     cursor = first_frame / config.FPS
@@ -127,8 +150,17 @@ def _commercial_shot(record: dict, source: Path, original_frames: int, cache: di
              "text": text} for left, right, text in lines if cursor + (left - start) / config.SPEED < shot_end]
     if not cues:
         raise RenderError(f"没有可核实的原声字幕：{record.get('id') or source.name}")
-    return {"in_s": round(start + origin, 4), "out_s": round(end + origin, 4),
-            "frames": frames, "cues": cues, "audio_start": origin, "video_start": video_start}, native_frames
+    in_s, out_s = (start, end) if sentence_timed else (round(start + origin, 4), round(end + origin, 4))
+    shot = {"in_s": in_s, "out_s": out_s, "frames": frames, "cues": cues,
+            "audio_start": origin, "video_start": video_start}
+    if sentence_timed:
+        shot["caption_timing"] = "sentence"
+    keys = record.get("sentence_keys")
+    if keys is not None:
+        shot["sentence_keys"] = [keys[row["n"]] for row in retained]
+    elif record.get("id"):
+        shot["sentence_keys"] = [library.sentence_key(record, row) for row in retained]
+    return shot, native_frames
 
 
 def build_plan(takes: list[dict], commercial: bool = False) -> dict:
@@ -223,8 +255,9 @@ def build_ass(plan: dict, width: int, height: int, style: str = "classic", cover
                 text = "".join((r"{\c" + gold + "}" + fragment + r"{\c}") if accent else fragment
                                for fragment, accent in segments)
             if text.strip():
+                wrap = r"\q0" if shot.get("caption_timing") == "sentence" else ""
                 rows.append(f"Dialogue: 0,{ass_time(cue['start'])},{ass_time(cue['end'])},Narration,,0,0,0,,"
-                            f"{{\\pos({round(width / 2)},{margin_y})}}{text}")
+                            f"{{\\pos({round(width / 2)},{margin_y}){wrap}}}{text}")
     if cover:
         title = cover.replace("{", "(").replace("}", ")")
         rows = [f"Dialogue: 0,0:00:00.00,0:00:01.00,Narration,,0,0,0,,"
@@ -318,7 +351,8 @@ def _package(plan: dict, scratch: Path, videos: list[Path], sounds: list[Path], 
     shot_rows, assets = [], []
     for index, shot in enumerate(plan["shots"], 1):
         key = f"{index:02}"
-        start = shot["offset"]
+        # Recover the exact frame clock before adding duration to the rounded display offset.
+        start = round(shot["offset"] * config.FPS) / config.FPS
         length = shot["frames"] / config.FPS
         shot_rows.append({
             "key": key, "role": shot.get("role") or "镜头", "text": shot["text"],
@@ -416,10 +450,10 @@ def export(takes: list[dict], title: str, out_dir: Path, mode: str = "final", mo
     config.WORK.mkdir(parents=True, exist_ok=True)
     width, height = (540, 960) if mode == "draft" else (1080, 1920)
     crf = 26 if mode == "draft" else 18
-    tell("planning", 1, "核对字级时间码与原声剪口" if review_id else "生成草稿时间线")
+    tell("planning", 1, "核对字幕时间码与原声剪口" if review_id else "生成草稿时间线")
     plan = build_plan(takes, commercial=review_id is not None)
     low, high = (30, 42) if short else (60, 80)
-    if review_id and style == "classic" and not low <= plan["seconds"] <= high:
+    if review_id and (short or style == "classic") and not low * config.FPS <= plan["frames"] <= high * config.FPS:
         raise RenderError(f"精剪后 {plan['seconds']:.1f} 秒，本次需要 {low}–{high} 秒，请重新定剪")
     out_dir.mkdir(parents=True, exist_ok=True)
     scratch = Path(tempfile.mkdtemp(prefix="jarvis-render-", dir=str(config.WORK)))
@@ -574,7 +608,9 @@ def export(takes: list[dict], title: str, out_dir: Path, mode: str = "final", mo
             "music": mood if mode == "final" else None,
             "shots": [{"source": shot["source"], "in_s": shot["in_s"], "out_s": shot["out_s"],
                        "session_id": shot["session_id"],
-                       "frames": shot["frames"], "text": shot["text"][:80]} for shot in plan["shots"]],
+                       "frames": shot["frames"], "text": shot["text"][:80],
+                       **{key: shot[key] for key in ("sentence_keys", "caption_timing") if key in shot}}
+                      for shot in plan["shots"]],
             "mp4": str(output),
             "package": str(package) if package else None,
             "bytes": output.stat().st_size,

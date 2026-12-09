@@ -93,6 +93,7 @@ main{padding:18px 20px 40px;max-width:1560px;margin:0 auto}
 .style-head .sku{color:var(--accent);font-family:Consolas,monospace}
 .days{display:flex;flex-direction:column;gap:10px;margin-top:12px}
 .day{border:1px solid var(--line);border-radius:10px;padding:10px 12px;background:#0e1522}
+.day>summary{cursor:pointer}
 .day header{display:flex;gap:12px;align-items:baseline;margin-bottom:8px}
 .day header b{font-size:14px}
 .rec{display:grid;grid-template-columns:64px 1fr auto;gap:10px;align-items:center;padding:6px 0;border-top:1px dashed #1b263a}

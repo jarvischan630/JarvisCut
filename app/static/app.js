@@ -551,7 +551,7 @@ async function openStyle(sku) {
     const key = row.session_id + ':' + row.round;
     if (key !== groupKey) {
       const scene = state.scenes.find(({ id }) => id === row.session_id);
-      group = el('section', { class: 'day' }, [el('header', {}, [
+      group = el('details', { class: 'day' }, [el('summary', {}, [
         el('b', { text: `${scene ? sceneLabel(scene) : row.session_id} · 第 ${row.round} 段讲解` }),
       ])]);
       originals.appendChild(group);

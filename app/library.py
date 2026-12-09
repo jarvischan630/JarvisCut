@@ -17,6 +17,10 @@ _LOCK = threading.RLock()
 _CACHE = {"mtime": None, "rows": []}
 
 
+def sentence_key(item: dict, sentence: dict) -> str:
+    return f"{item['id']}:{sentence['n']}"
+
+
 def _styles_root() -> Path:
     return config.LIBRARY / "styles"
 
