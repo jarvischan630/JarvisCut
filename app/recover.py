@@ -83,12 +83,17 @@ def seal_folder(folder: Path, room_id: str = "", anchor: str = "") -> dict | Non
 
 def orphans(session_id: str, min_age: float = 60.0) -> list[Path]:
     """还没被当前录制占用、且 60 秒没再写入的录制目录。"""
-    folder = capture.session_dir(session_id)
     state = capture.monitor_state(session_id)
+    session = capture.session_dir(session_id)
+    worker = read(session / "worker.json", {}) or {}
+    if ((state.get("status") == "stopped" or (session / "runtime" / "STOP").is_file())
+            and worker.get("status") in ("running", "starting")
+            and capture._alive(worker.get("pid") or 0)):
+        return []
     current = str(state.get("session") or "")
     alive = capture._alive(state.get("ffmpeg_pid") or 0) if state.get("ffmpeg_pid") else False
     out = []
-    media = folder / "media"
+    media = capture.media_dir(session_id)
     if not media.is_dir():
         return out
     for record_dir in media.glob("**/raw"):

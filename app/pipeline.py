@@ -1,7 +1,7 @@
 """后台流水线：重启/暂停之后，把之前没处理完的素材接着处理。
 
-顺序：补封孤儿 TS → 逐段转写 → 逐窗口归款。
-每一步都幂等：已封的不重封、已转写的不重转、已有账本的窗口不重判。
+顺序：补封孤儿 TS → 对已有字幕逐窗口归款。
+已封的不重封，已有账本的窗口不重判。
 """
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ import threading
 import time
 import traceback
 
-from . import asr, asr_order, capture, classify, config, library, recover, windows
+from . import asr, capture, classify, config, library, recover, windows
 from .store import now, write
 
 _LOCK = threading.Lock()
@@ -19,7 +19,7 @@ STATE = {"at": None, "stage": "idle", "session": None, "detail": "", "error": No
 
 
 def status() -> dict:
-    return {**STATE, "running": _STARTED, "at": STATE.get("at")}
+    return {**STATE, "running": _STARTED, "transcription": asr.active()}
 
 
 def _save() -> None:
@@ -41,6 +41,8 @@ def _analyze_missing(session_id: str, known: set[str]) -> int:
     for window in windows.windows(session_id):
         if _ledger(session_id, window["id"]).is_file():
             continue
+        STATE.update(stage="analyzing", detail=f"归款 {window['id']}")
+        _save()
         analysis = classify.analyze(session_id, window, known)
         library.save_window(session_id, window, analysis,
                             windows.window_date(session_id, window), analysis["by"])
@@ -66,25 +68,8 @@ def _cycle() -> None:
                 if sealed:
                     STATE["sealed"] += len(sealed)
 
-                # 2) 转一段 → 立刻归款 → 再转下一段（先出能用的款，不等全部转完）
-                known = library.known_skus()
-                while True:
-                    ranked = asr_order.pending_ranked(session_id)
-                    if not ranked:
-                        break
-                    segment, coverage = ranked[0]
-                    STATE.update(stage="transcribing",
-                                 detail=f"剩 {len(ranked)} 段；先转卡覆盖 {coverage:.0f}s 的那段")
-                    _save()
-                    asr.transcribe_one(session_id)
-                    STATE["transcribed"] += 1
-                    STATE.update(stage="analyzing", detail="归款新转写的窗口")
-                    _save()
-                    _analyze_missing(session_id, known)
-                    known = library.known_skus()
-
-                # 3) 补齐：补封后可能出现新窗口
-                _analyze_missing(session_id, known)
+                # 已有字幕直接归款，录制与归款不等待本地识别。
+                _analyze_missing(session_id, library.known_skus())
             except Exception as exc:  # noqa: BLE001 - 一个场次失败不影响下一个
                 STATE.update(stage="error", error=f"{type(exc).__name__}: {exc}",
                              detail=traceback.format_exc()[-500:])

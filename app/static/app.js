@@ -11,6 +11,9 @@ const state = {
   jobId: null,
   styles: [],
   styleSku: null,
+  scenes: [],
+  libraryRoom: '',
+  libraryScope: [],
   doctor: null,
   unusedKind: 'idle',
   unusedDate: '',
@@ -27,11 +30,19 @@ function toast(message, bad) {
 }
 
 async function api(path, options) {
-  const response = await fetch(path, {
-    headers: { 'Content-Type': 'application/json' },
-    ...options,
-  });
-  const text = await response.text();
+  const signal = !options?.method || options.method === 'GET' ? AbortSignal.timeout(8000) : undefined;
+  let response, text;
+  try {
+    response = await fetch(path, {
+      headers: { 'Content-Type': 'application/json' },
+      signal,
+      ...options,
+    });
+    text = await response.text();
+  } catch (error) {
+    if (signal?.aborted) throw new Error('工作台读取超时，请稍后刷新');
+    throw error;
+  }
   let data = null;
   try { data = text ? JSON.parse(text) : null; } catch { data = { detail: text }; }
   if (!response.ok) {
@@ -126,30 +137,33 @@ function renderSession(session) {
     renderLive(null);
     $('#btn-record').disabled = true;
     $('#btn-stop').disabled = true;
-    $('#btn-asr').disabled = true;
     $('#btn-analyze').disabled = true;
     return;
   }
-  renderLive(session);
+  const live = session.live || {};
+  const worker = session.worker || {};
+  const workerActive = ['running', 'starting'].includes(worker.status);
+  const sealing = session.status === 'sealing' || (workerActive && live.monitor === 'stopped');
+  renderLive(session, sealing);
   add('场次', session.id);
-  add('状态', session.status);
+  add('状态', sealing ? '正在封尾段' : session.status);
+  if (session.segment_seconds) add('封段间隔', `${session.segment_seconds / 60} 分钟`);
   add('分段', `${session.segment_count} 段 / ${fmtClock(session.sealed_seconds)}`);
   add('商品卡', `${(session.cards || {}).lines || 0} 条采样 · ${Object.keys((session.cards || {}).skus || {}).length} 个款号`);
   add('录制进程', (session.worker || {}).status || '—');
   if ((session.worker || {}).error) add('错误', session.worker.error.slice(0, 120));
-  const workerOk = (session.worker || {}).status !== 'error';
-  const liveMeta = session.live || {};
-  const recording = workerOk && (['running', 'starting'].includes((session.worker || {}).status)
-    || (liveMeta.monitor === 'recording' && liveMeta.ffmpeg_alive !== false));
-  $('#btn-record').disabled = recording;
+  const recording = !sealing && worker.status !== 'error' && (workerActive
+    || (live.monitor === 'recording' && live.ffmpeg_alive !== false));
+  $('#btn-record').disabled = recording || sealing;
   $('#btn-stop').disabled = !recording;
-  $('#btn-asr').disabled = !session.segment_count;
   $('#btn-analyze').disabled = !(session.asr && session.asr.done > 0);
   const asr = session.asr || {};
-  const live = session.live || {};
-  setStep('record', recording ? 'run' : (session.segment_count ? 'ok' : ''),
-    recording ? `录制中 ${fmtClock(live.elapsed || 0)} · ${live.disk_mb || 0} MB` : `${session.segment_count} 段`);
-  setStep('asr', asr.status === 'running' ? 'run' : (asr.done ? 'ok' : ''), asr.total ? `${asr.done || 0}/${asr.total}` : (asr.status || '—'));
+  setStep('record', recording || sealing ? 'run' : (session.segment_count ? 'ok' : ''),
+    sealing ? '正在封尾段' : (recording ? `录制中 ${fmtClock(live.elapsed || 0)} · ${live.disk_mb || 0} MB` : `${session.segment_count} 段`));
+  const asrLabel = { running: '本地转写中', stopping: '正在停止', stopped: '已停止', error: '转写失败',
+    interrupted: '已中断', waiting: '等剪映字幕', finished: '字幕就绪' }[asr.status];
+  setStep('asr', ['running', 'stopping'].includes(asr.status) ? 'run' : (asr.done ? 'ok' : ''),
+    asr.total ? `${asrLabel || '字幕'} · ${asr.done || 0}/${asr.total}` : '等首段封存');
   const ledger = session.ledger || [];
   const totals = ledger.reduce((acc, row) => {
     acc.blocks += row.blocks || 0;
@@ -171,7 +185,7 @@ function fmtAge(seconds) {
   return m + ' 分 ' + Math.round(seconds % 60) + ' 秒前';
 }
 
-function renderLive(session) {
+function renderLive(session, sealing = false) {
   const box = $('#record-live');
   if (!box) return;
   if (!session) {
@@ -181,7 +195,7 @@ function renderLive(session) {
   }
   const live = session.live || {};
   const worker = session.worker || {};
-  const status = session.status;
+  const status = sealing ? 'sealing' : session.status;
   const writeAge = live.last_write_age;
   const grew = (live.delta_bytes || 0) > 0;
   let state = 'idle';
@@ -191,8 +205,8 @@ function renderLive(session) {
     state = (grew || (writeAge !== null && writeAge < 6)) ? 'ok' : 'warn';
     label = state === 'ok' ? '正在录制' : '录制中（最近没写入）';
   } else if (status === 'recording') { state = 'warn'; label = '录制中但 ' + fmtAge(writeAge) + '没写入'; }
+  else if (status === 'sealing') { state = 'warn'; label = '正在封尾段'; }
   else if (live.monitor === 'waiting') { state = 'idle'; label = '等待开播'; }
-  else if (status === 'sealing') { state = 'warn'; label = '正在封段'; }
   else if (session.segment_count) { state = 'idle'; label = '本场已结束（有封存分段）'; }
   box.dataset.state = state;
   const parts = [`<span class="dot"></span><b>${label}</b>`];
@@ -238,9 +252,30 @@ function renderSegments(session) {
   const segments = (session.timeline || {}).segments || [];
   if (!segments.length) { list.appendChild(el('li', { class: 'empty', text: '还没有封存分段' })); return; }
   for (const segment of segments) {
+    const copy = el('button', { type: 'button', text: '复制视频路径' });
+    copy.onclick = async () => {
+      try { await navigator.clipboard.writeText(segment.source); toast('已复制封段视频路径'); }
+      catch (error) { toast(error.message, true); }
+    };
+    const upload = el('input', { type: 'file', accept: '.srt', 'aria-label': '导入这段视频的剪映 SRT' });
+    upload.onchange = async () => {
+      const file = upload.files[0];
+      if (!file) return;
+      upload.disabled = true;
+      try {
+        const result = await api(`/api/sessions/${session.id}/segments/${segment.id}/subtitles`,
+          { method: 'POST', body: JSON.stringify({ srt: await file.text() }) });
+        toast(`已导入 ${result.sentences} 条字幕`);
+        if (state.sessionId === session.id) await loadSession();
+      } catch (error) { toast(error.message, true); }
+      finally { upload.value = ''; upload.disabled = false; }
+    };
     list.appendChild(el('li', {}, [
       el('div', { class: 't', text: `#${segment.seq + 1}  ${fmtClock(segment.duration)}  ${segment.id.slice(0, 12)}` }),
       el('div', { class: 'm', text: `会话 ${fmtClock(segment.t0)} 起 · ${segment.wall_start || ''}` }),
+      el('div', { class: 'actions' }, [
+        copy, segment.has_subtitles ? el('span', { class: 'm', text: '字幕已就绪' }) : upload,
+      ]),
     ]));
   }
 }
@@ -254,10 +289,19 @@ $('#session-refresh').addEventListener('click', () => loadSessions(state.session
 $('#btn-create').addEventListener('click', async () => {
   const url = $('#room-url').value.trim();
   if (!url) { toast('先粘一个直播间链接', true); return; }
+  const minutes = $('#segment-minutes');
+  if (!minutes.reportValidity()) return;
   try {
+    if (minutes.value !== '') {
+      const health = await api('/api/health');
+      if (health.default_segment_minutes == null) {
+        throw new Error('重启工作台后才能设置自定义封段间隔');
+      }
+    }
     const created = await api('/api/sessions', {
       method: 'POST',
-      body: JSON.stringify({ url, track_cards: $('#track-cards').checked }),
+      body: JSON.stringify({ url, track_cards: $('#track-cards').checked,
+        segment_minutes: minutes.value === '' ? null : minutes.valueAsNumber }),
     });
     toast('已建场次 ' + created.id);
     $('#create-hint').textContent = '场次已建好，点“开始录制”。商品卡需要你另外开一个 Edge 窗口停在直播间页面。';
@@ -301,28 +345,74 @@ async function pollJob() {
     state.jobId = null;
     await loadSession();
     if (state.tab === 'library') await loadStyles();
+  } else if (entry.status === 'stopped') {
+    state.jobId = null;
+    await loadSession();
   } else {
     toast(entry.error || '任务失败', true);
     state.jobId = null;
   }
 }
 
-$('#btn-asr').addEventListener('click', () => {
-  if (!state.sessionId) return;
-  startJob(`/api/sessions/${state.sessionId}/transcribe`, {}, '逐句转写');
-});
 $('#btn-analyze').addEventListener('click', () => {
   if (!state.sessionId) return;
   startJob(`/api/sessions/${state.sessionId}/analyze`, { force: false }, '10 分钟归款');
 });
 
 // ---------- 款库 ----------
+function libraryParams() {
+  return new URLSearchParams(state.libraryScope.map((id) => ['session_ids', id]));
+}
+
+function sceneLabel(scene) {
+  return scene.started_at.match(/^\d{4}-\d\d-\d\dT\d\d:\d\d/)?.[0].replace('T', ' ') || scene.id;
+}
+
+function renderScenes() {
+  const host = $('#library-host');
+  const scenes = $('#library-scene');
+  const labels = new Map();
+  for (const scene of state.scenes) {
+    if (!labels.has(scene.room_id) || (!labels.get(scene.room_id) && scene.anchor)) {
+      labels.set(scene.room_id, scene.anchor);
+    }
+  }
+  if (!labels.has(state.libraryRoom)) state.libraryRoom = labels.keys().next().value || '';
+  host.replaceChildren(...Array.from(labels, ([room, anchor]) =>
+    el('option', { value: room, text: anchor ? `${anchor} · ${room}` : `直播间 ${room}` })));
+  host.value = state.libraryRoom;
+  const rows = state.scenes.filter((scene) => scene.room_id === state.libraryRoom);
+  const mix = $('#library-mix').checked;
+  state.libraryScope = state.libraryScope.filter((id) => rows.some((scene) => scene.id === id));
+  if (!mix) state.libraryScope = state.libraryScope.slice(0, 1);
+  if (!state.libraryScope.length && rows.length) state.libraryScope = [rows[0].id];
+  scenes.multiple = mix;
+  scenes.size = mix ? Math.min(5, Math.max(rows.length, 2)) : 1;
+  scenes.replaceChildren(...rows.map((scene) => {
+    const option = el('option', { value: scene.id, text: sceneLabel(scene) + (scene.status === 'recording' ? ' · 录制中' : '') });
+    option.selected = state.libraryScope.includes(scene.id);
+    return option;
+  }));
+}
+
 async function loadStyles() {
+  const request = state.libraryRequest = (state.libraryRequest || 0) + 1;
   try {
-    const query = state.sessionId ? '?session_id=' + encodeURIComponent(state.sessionId) : '';
-    const [rows, ready] = await Promise.all([api('/api/styles' + query), api('/api/readiness' + query)]);
+    const scenes = await api('/api/library/scenes');
+    if (request !== state.libraryRequest) return;
+    state.scenes = scenes;
+    renderScenes();
+    const query = libraryParams();
+    const [rows, ready] = state.libraryScope.length
+      ? await Promise.all([api('/api/styles?' + query), api('/api/readiness?' + query)])
+      : [[], null];
+    if (request !== state.libraryRequest) return;
     state.styles = rows;
     state.readiness = ready;
+    if (!rows.some((row) => row.sku === state.styleSku)) {
+      state.styleSku = null;
+      $('#style-body').textContent = state.libraryScope.length ? '左边选一个款。' : '还没有录制场次。';
+    }
   } catch (error) { toast(error.message, true); return; }
   renderReadiness();
   renderStyles();
@@ -341,7 +431,7 @@ function renderReadiness() {
     `<span class="pill">还差素材/证据 <b>${s.blocked || 0}</b></span>`,
   ];
   box.innerHTML = parts.join('');
-  const first = (data.styles || []).find((row) => row.blockers && row.blockers.length && !row.exported);
+  const first = (data.styles || []).find((row) => row.blockers?.length && !row.exported?.length);
   if (first) {
     box.appendChild(el('span', { class: 'meta', text: `为什么还没有成片：${first.sku} — ${first.blockers[0]}` }));
   }
@@ -374,50 +464,113 @@ function renderStyles() {
 
 $('#style-search').addEventListener('input', renderStyles);
 $('#styles-refresh').addEventListener('click', loadStyles);
+$('#library-host').addEventListener('change', (event) => {
+  state.libraryRoom = event.target.value;
+  state.libraryScope = [];
+  $('#library-mix').checked = false;
+  changeLibraryScope();
+});
+$('#library-scene').addEventListener('change', (event) => {
+  state.libraryScope = Array.from(event.target.selectedOptions, (option) => option.value);
+  changeLibraryScope();
+});
+$('#library-mix').addEventListener('change', changeLibraryScope);
+
+function changeLibraryScope() {
+  state.styleSku = null;
+  state.styles = [];
+  renderStyles();
+  $('#style-body').textContent = '读取所选场次…';
+  loadStyles();
+}
 
 async function openStyle(sku) {
+  const request = state.styleRequest = (state.styleRequest || 0) + 1;
   state.styleSku = sku;
   renderStyles();
   const body = $('#style-body');
   body.className = '';
   body.innerHTML = '<div class="empty-state">读取中……</div>';
-  let detail;
-  try { detail = await api('/api/styles/' + encodeURIComponent(sku)); } catch (error) {
+  let detail, sentenceData;
+  const base = '/api/styles/' + encodeURIComponent(sku);
+  const query = libraryParams();
+  try {
+    [detail, sentenceData] = await Promise.all([api(base + '?' + query), api(base + '/sentences?' + query)]);
+  } catch (error) {
+    if (state.styleSku !== sku || state.styleRequest !== request) return;
     body.innerHTML = '';
     body.appendChild(el('div', { class: 'empty-state', text: error.message }));
     return;
   }
+  if (state.styleSku !== sku || state.styleRequest !== request) return;
   const style = detail.style || {};
   body.innerHTML = '';
   body.appendChild(el('div', { class: 'style-head' }, [
     el('h2', { text: style.name || sku }),
     el('span', { class: 'sku', text: sku }),
-    el('span', { class: 'meta', text: `${(style.aliases || []).length} 个别名 · ${(detail.dates || []).length} 天有素材` }),
+    el('span', { class: 'meta', text: `${(detail.dates || []).length} 场有素材` }),
   ]));
   const entry = (state.readiness?.styles || []).find((row) => row.sku === sku);
   if (entry && entry.blockers && entry.blockers.length) {
     body.appendChild(el('ul', { class: 'blockers' }, entry.blockers.map((text) => el('li', { text }))));
   }
   const styleSelect = el('select', { 'aria-label': '成片风格' }, [
-    el('option', { value: 'official', text: '官方参考风格' }),
     el('option', { value: 'classic', text: 'Jarvis 原版' }),
+    el('option', { value: 'official', text: '官方参考风格' }),
   ]);
   const modelSelect = el('select', { 'aria-label': '定剪模型' }, [
-    el('option', { value: 'compare', text: '双模型盲测' }),
     el('option', { value: 'deepseek', text: 'DeepSeek' }),
     el('option', { value: 'luna', text: 'Luna' }),
+    el('option', { value: 'compare', text: '双模型盲测' }),
   ]);
+  const selectionMode = el('select', { 'aria-label': '选句范围' }, [
+    el('option', { value: 'prefer', text: '优先用已勾选，可补未用原句' }),
+    el('option', { value: 'only', text: '只用我勾选的' }),
+  ]);
+  const short = el('input', { type: 'checkbox' });
+  const selected = new Set();
   body.appendChild(el('div', { class: 'actions' }, [
-    styleSelect, modelSelect,
-    el('button', { class: 'primary', text: '同款定剪并导出', onclick: () => startReview(sku, styleSelect.value, modelSelect.value) }),
+    styleSelect, modelSelect, selectionMode, el('label', {}, [short, ' 允许 30 秒起短版']),
+    el('button', { class: 'primary', text: '同款定剪并导出', onclick: () =>
+      startReview(sku, styleSelect.value, modelSelect.value, [...selected], selectionMode.value, short.checked) }),
     el('button', { text: '导出审片草稿', onclick: () => exportStyle(sku, 'draft') }),
   ]));
   body.appendChild(el('div', { id: 'sku-reviews' }));
-  await loadReviews('#sku-reviews', sku);
+  loadReviews('#sku-reviews', sku);
   const player = el('div', { class: 'split2' });
   const videoBox = el('div', {}, [el('div', { class: 'empty-state', text: '点左边任意一条 ▶ 回放原声片段' })]);
   player.appendChild(videoBox);
   body.appendChild(player);
+  const originals = el('details', { class: 'day' }, [el('summary', {
+    text: `勾选原句 · ${sentenceData.sentences.filter((line) => !line.clips.length).length} 句未用`,
+  })]);
+  body.appendChild(originals);
+  if (sentenceData.reason) originals.appendChild(el('p', { text: sentenceData.reason }));
+  let group, groupKey;
+  for (const row of sentenceData.sentences) {
+    const key = row.session_id + ':' + row.round;
+    if (key !== groupKey) {
+      const scene = state.scenes.find(({ id }) => id === row.session_id);
+      group = el('details', { class: 'day' }, [el('summary', {}, [
+        el('b', { text: `${scene ? sceneLabel(scene) : row.session_id} · 第 ${row.round} 段讲解` }),
+      ])]);
+      originals.appendChild(group);
+      groupKey = key;
+    }
+    const checkbox = el('input', { type: 'checkbox', 'aria-label': '选用：' + row.text,
+      onchange: (event) => event.target.checked ? selected.add(row.key) : selected.delete(row.key) });
+    const usage = row.clips.length
+      ? el('details', { class: 'why' }, [
+        el('summary', { text: `已用 ${row.clips.length} 次` }),
+        el('ul', {}, row.clips.map((title) => el('li', { text: title }))),
+      ])
+      : el('span', { class: 'why', text: '未用' });
+    group.appendChild(el('div', { class: 'rec' }, [
+      el('label', { class: 'tc' }, [checkbox, fmtClock(row.at)]),
+      el('div', {}, [el('div', { class: 'txt', text: row.text }), usage]),
+      el('button', { class: 'ghost', text: '▶', onclick: () => playRecord(row.record, videoBox) }),
+    ]));
+  }
   const days = el('div', { class: 'days' });
   body.appendChild(days);
   if (!(detail.dates || []).length) {
@@ -427,7 +580,7 @@ async function openStyle(sku) {
   for (const day of detail.dates) {
     const box = el('div', { class: 'day' });
     box.appendChild(el('header', {}, [
-      el('b', { text: day.date }),
+      el('b', { text: state.scenes.find(({ id }) => id === day.session_id)?.started_at.slice(0, 16).replace('T', ' ') || day.date }),
       el('span', { class: 'meta', text: `选入 ${day.take} 段 ${fmtClock(day.take_seconds)} · 舍弃 ${day.drop} · 待核 ${day.pending}` }),
     ]));
     for (const row of day.records) {
@@ -458,14 +611,12 @@ async function exportStyle(sku, mode) {
   try {
     const entry = await api('/api/exports', {
       method: 'POST',
-      body: JSON.stringify({ sku, mode, mood: '暖调电钢琴', max_seconds: 80 }),
+      body: JSON.stringify({ sku, mode, mood: '暖调电钢琴', max_seconds: 80, session_ids: state.libraryScope }),
     });
     state.jobId = entry.id;
     toast('开始渲染：' + (mode === 'final' ? '商用版' : '审片草稿') + '（成片页可看进度）');
     $('#job-meta').textContent = 'export · ' + entry.id;
-    state.tab = 'exports';
-    showTab('exports');
-    await loadExports();
+    switchTab('exports');
   } catch (error) { toast(error.message, true); }
 }
 
@@ -548,12 +699,13 @@ $('#unused-date').addEventListener('change', loadUnused);
 $('#unused-refresh').addEventListener('click', loadUnused);
 
 // ---------- 同款定剪 ----------
-async function startReview(sku, style, model) {
+async function startReview(sku, style, model, selected, selection_mode, short) {
   try {
-    const job = await api('/api/reviews', { method: 'POST', body: JSON.stringify({ sku, style, model }) });
+    const job = await api('/api/reviews', { method: 'POST', body: JSON.stringify({
+      sku, style, model, selected, selection_mode, short, session_ids: state.libraryScope,
+    }) });
     state.jobId = job.id;
-    showTab('exports');
-    await loadExports();
+    switchTab('exports');
   } catch (error) { toast(error.message, true); }
 }
 
@@ -561,7 +713,8 @@ async function loadReviews(selector, sku) {
   const box = $(selector);
   if (!box) return;
   const reveal = !!state.revealReviews;
-  const params = new URLSearchParams({ reveal });
+  const params = sku ? libraryParams() : new URLSearchParams();
+  params.set('reveal', reveal);
   if (sku) params.set('sku', sku);
   try {
     const rows = await api('/api/reviews?' + params);
@@ -655,6 +808,25 @@ async function renderJobs() {
         logBox.textContent = (full.lines || []).slice(-40).join('\n');
       } catch (e) { toast(e.message, true); }
     } }));
+    if (row.can_dismiss) {
+      const label = '移除任务记录（保留日志）';
+      actions.appendChild(el('button', {
+        class: 'ghost', text: '🗑', title: label, 'aria-label': label,
+        onclick: async (event) => {
+          const button = event.currentTarget;
+          button.disabled = true;
+          try {
+            await api(`/api/jobs/${encodeURIComponent(row.id)}/dismiss`, { method: 'POST' });
+            boxEl.remove();
+            delete box.dataset.stamp;
+            await renderJobs();
+          } catch (error) {
+            button.disabled = false;
+            toast(error.message, true);
+          }
+        },
+      }));
+    }
     boxEl.appendChild(actions);
     box.appendChild(boxEl);
   }
@@ -675,6 +847,11 @@ async function loadExports() {
     const box = el('div', { class: 'export' });
     box.appendChild(el('h4', { text: `${row.title || ''} · ${row.mode || ''}` }));
     box.appendChild(el('div', { class: 'why', text: `${fmtClock(row.seconds)} · ${row.frames} 帧 · ${row.resolution || ''} · 配乐 ${row.music || '无'} · ${(row.bytes / 1048576).toFixed(1)} MB · ${row.verified_at || ''}` }));
+    if (row.archive) {
+      const archived = row.archive.state === 'archived';
+      const note = archived ? '已归档到 E 盘' : '已在 D 盘，可播放 · 等待归档到 E 盘';
+      box.appendChild(el('div', { class: 'why', text: note, title: row.archive.error || '' }));
+    }
     if (row.exists) {
       box.appendChild(el('video', { controls: '', preload: 'none', src: row.url }));
       const links = el('div', { class: 'actions' });
@@ -721,13 +898,34 @@ async function refreshPipeline() {
     line.textContent = bits.join(' · ');
     line.style.color = p.stage === 'error' ? '#f2606a' : '';
     if (p.error) line.textContent += ' · ' + String(p.error).slice(0, 120);
+    const task = p.transcription;
+    const stop = $('#btn-stop-asr');
+    stop.hidden = !task || !['running', 'stopping'].includes(task.status);
+    stop.disabled = !task || task.status !== 'running';
+    $('#asr-line').textContent = task
+      ? `${task.status === 'stopping' ? '正在停止' : '本地转写'} · 场次 ${task.session_id} · ${task.done}/${task.total} 段 · 已用 ${fmtClock(Math.max(0, (Date.now() - Date.parse(task.started_at)) / 1000))}${task.current ? ' · ' + task.current : ''}`
+      : '本地转写空闲';
+    stop.onclick = async () => {
+      stop.disabled = true;
+      try {
+        await api(`/api/sessions/${task.session_id}/transcribe/${task.task_id}/stop`, { method: 'POST' });
+        toast('已请求停止该场转写');
+      } catch (error) { toast(error.message, true); }
+      await refreshPipeline();
+    };
   } catch { /* 后端重启中 */ }
 }
 
 async function refreshLive() {
-  if (!state.sessionId) return;
+  const sessionId = state.sessionId;
+  if (!sessionId) return;
   try {
-    const live = await api(`/api/sessions/${state.sessionId}/live`);
+    const live = await api(`/api/sessions/${sessionId}/live`);
+    if (state.sessionId !== sessionId) return;
+    if (live.segment_count !== state.session?.segment_count) {
+      await loadSession();
+      return;
+    }
     state.session = Object.assign({}, state.session, live);
     renderSession(state.session);
   } catch { /* 后端重启中：下一轮再试，不清空界面 */ }
@@ -743,8 +941,8 @@ async function refreshLive() {
     toast('后端没有响应', true);
     return;
   }
-  await loadSessions();
-  await loadDoctor();
+  loadSessions().catch(error => toast(error.message, true));
+  loadDoctor();
   setInterval(async () => {
     if (state.jobId) await pollJob();
     if (state.tab === 'record' && state.sessionId) { await refreshLive(); await refreshPipeline(); }

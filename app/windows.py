@@ -45,8 +45,7 @@ def _segment_start(path: str) -> dt.datetime | None:
     return None
 
 
-def aligned(segment: dict) -> dict | None:
-    """逐句 + 逐字时间码。先看本工作台的转写目录，再看录制目录旁的旧产物。"""
+def aligned_path(segment: dict) -> Path | None:
     candidates = []
     session_id = segment.get("session_id")
     if session_id:
@@ -54,20 +53,27 @@ def aligned(segment: dict) -> dict | None:
     candidates.append(Path(segment["source"]).parent / "识别" / Path(segment["source"]).stem / "aligned.json")
     for path in candidates:
         if path.is_file():
-            return read(path)
+            return path
     return None
 
 
-def timeline(session_id: str) -> dict:
-    meta = read(session_dir(session_id) / "session.json", {}) or {}
+def aligned(segment: dict) -> dict | None:
+    """逐句和可用的逐字时间码。"""
+    path = aligned_path(segment)
+    return read(path) if path is not None else None
+
+
+def timeline(session_id: str, *, cached: dict | None = None) -> dict:
+    meta = cached if cached is not None else (read(session_dir(session_id) / "session.json", {}) or {})
     fallback = dt.datetime.fromisoformat(meta["created_at"]) if meta.get("created_at") else dt.datetime.now().astimezone()
     segments = []
-    for segment in scan(session_id):
-        start = _segment_start(segment["source"]) or fallback
+    for segment in (cached["segments"] if cached is not None else scan(session_id)):
+        block_start = _segment_start(segment["source"]) or fallback
+        start = block_start + dt.timedelta(seconds=segment["t0"])
         segments.append({**segment, "wall_start": start.isoformat(), "wall_start_ts": start.timestamp()})
-    # 多段（断流重连）时 source_offset 会从 0 重新开始，不能拿它当会话时间轴；
-    # 统一用"墙钟 - 最早一段的墙钟"做绝对秒。
+    # 每次重连从新的录制目录和偏移零开始，再统一换算成场次时间轴。
     if segments:
+        segments.sort(key=lambda s: s["wall_start_ts"])
         base = min(s["wall_start_ts"] for s in segments)
         for segment in segments:
             segment["t0"] = round(segment["wall_start_ts"] - base, 3)
@@ -165,6 +171,7 @@ def windows(session_id: str) -> list[dict]:
     """会话时间轴上切 10 分钟窗口；窗口不重叠，句子只归一个窗口。"""
     line = timeline(session_id)
     out: list[dict] = []
+    legacy_count = 0
     for segment in line["segments"]:
         data = aligned(segment)
         if not data:
@@ -172,12 +179,18 @@ def windows(session_id: str) -> list[dict]:
         rows = [row for row in sentences(segment, data) if row["abs_end"] > row["abs_start"]]
         seg_start, seg_end = segment["t0"], segment["t0"] + segment["duration"]
         cursor = seg_start
+        segment_window = 0
         while cursor < seg_end - 1e-6:
             end = min(cursor + config.WINDOW_SECONDS, seg_end)
             inside = [row for row in rows if row["abs_start"] >= cursor - 0.05 and row["abs_start"] < end - 0.02]
             if inside:
+                if data.get("provider") == "jianying_srt":
+                    window_id = f"srt-{segment['id']}-{segment_window:02d}"
+                else:
+                    legacy_count += 1
+                    window_id = f"w{legacy_count:04d}"
                 out.append({
-                    "id": f"w{len(out) + 1:04d}",
+                    "id": window_id,
                     "segment_id": segment["id"],
                     "segment_source": segment["source"],
                     "segment_seq": segment["seq"],
@@ -188,6 +201,7 @@ def windows(session_id: str) -> list[dict]:
                     "text": "".join(row["text"] for row in inside),
                 })
             cursor = end
+            segment_window += 1
     return out
 
 
